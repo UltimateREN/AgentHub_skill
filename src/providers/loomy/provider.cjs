@@ -215,6 +215,10 @@ function createLoomy(settings = {}) {
         }
       };
       yield* withContentRemediation({ input: request.input, execute, signal: ctx.signal,
+        // 显式声明降级窗口的归属：loomy 撞的审核只属于 loomy。
+        // 现在 degrade 已按渠道分格，不传会退回全局格 —— 单渠道时行为相同，
+        // 但多渠道接入后这一格就是互相污染的源头，宁可在此写死。
+        scope: "loomy",
         async reserveAttempt() {
           // No legacy local counter fallback: a second send is permitted only
           // by the host's shared gateway-request budget.

@@ -3,6 +3,11 @@ const crypto = require("node:crypto");
 const { descriptor } = require("../../model-descriptor.cjs");
 const { sse, errorDetail } = require("../../network/sse.cjs");
 const { forwardError, hasContent } = require("../../../sdk/provider-protocol.cjs");
+// 对外错误文案的凭据剔除（为什么必须在构造错误**之前**做、为什么按长度倒序替换，
+// 见 src/execution/error-redact.cjs 模块头）。本家额外要挡的是 **模型 apiKey**：
+// coding-plan 走的是 `x-api-key` + `Bearer <apiKey>` 的模型侧密钥，
+// 上游把它回显进 400/403 的 message 里是完全可能的形状。
+const { redactSecrets, secretValues } = require("../../execution/error-redact.cjs");
 const anthropic = require("./anthropic.cjs");
 const officialSystem = require("./official-system.cjs");
 
@@ -53,22 +58,52 @@ const STATIC_MODELS = Object.freeze([
   { id: "GLM-4.6V", name: "GLM-4.6V", capabilities: { reasoning: false } },
   { id: "GLM-5V-Turbo", name: "GLM-5V Turbo", capabilities: { reasoning: false } },
 ]);
-function mappedError(status, data, raw) {
+function mappedError(status, data, raw, secrets = null) {
   const text = String(data?.message || data?.msg || data?.error?.message || raw || "ZCode 上游请求失败").slice(0, 1024);
   const match = /^\[(\d{3,5})\]/.exec(text);
   const code = Number(data?.code ?? data?.error?.code ?? match?.[1]) || 0;
   const quota = status === 402 || [1005, 1113].includes(code) || /insufficient|quota exhausted|balance|余额不足|额度|recharge/i.test(text);
   const rate = status === 429 || [3002, 3008, 3009, 3010].includes(code);
   const captcha = code === 3007 || /captcha|verify/i.test(text);
-  const auth = !captcha && (status === 401 || status === 403 || [401, 1006, 3012].includes(code));
+  // **3012 是风控拦截，不是凭据失效**（示例 wasm/zcode/src/errors.rs:37-47 `risk()` +
+  // :51-57 `stop()` 把它归入「停止尝试」档，且额外给了文案判据 `request has been blocked
+  // due to unusual activity`）。改造前它和 401/1006 一起落进 `auth`：
+  //   category=auth → 宿主 applyExtensionFailure → pool.coolAccount("relogin")
+  //   → 账号被置成 **status=relogin、coolUntil=0**，也就是「不重新登录就永远不再被选中」。
+  // 于是一次风控（多半是本机 IP/设备节奏被上游盯上）会把好端端的号逐个判成"要重登"，
+  // 全池换号风暴 + 用户被迫重新登录 —— 而重登并不能消掉风控判定。
+  // 现在对齐 workbuddy 11140 的既有档位：`account_blocked`（pool.cjs:258 专为
+  // 「上游风控拦截」设的 2h 小时级冷却：不会像 relogin 那样判死，也不会 60s 就回去再撞）。
+  // `retryable:false` 让转发层**不换号**（extension-executor 据此把 switchable 置假并 break），
+  // 把真实原因原样交给客户端，符合"风控状态下换号无意义"。
+  const risk = code === 3012 || (matches403ish(status) && /unusual activity|blocked due to/i.test(text));
+  const auth = !risk && !captcha && (status === 401 || status === 403 || [401, 1006].includes(code));
+  // 凭据剔除：`text` 是上游原文（可能回显 Authorization / x-api-key），
+  // `secrets` 由调用方把「本次真正发出去的那把密钥」传进来 —— 只有调用方知道这一发
+  // 用的是模型侧 apiKey 还是账号侧 jwt，函数内部猜不出来，所以在这里收参数而不是自取。
+  const clean = value => redactSecrets(value, secretValues(secrets));
+  // 风控单独一档并**先于**其它判定返回：它既不是额度也不是凭据问题，
+  // 复用号池已有的 account_blocked 档位（pool.cjs:258「上游风控拦截」2h 小时级冷却）。
+  if (risk) {
+    return forwardError({
+      code: "UPSTREAM_ACCOUNT_BLOCKED",
+      message: clean(`ZCode 上游风控拦截（${text.slice(0, 160)}）。已暂停使用该账号 2 小时；`
+        + "这通常是本机出口或设备节奏被上游判定为异常，换号与重新登录都不能解除，请稍后重试或更换出口。"),
+      category: "account", scope: "account", status: 403,
+      replay: "safe", retryable: false,
+    });
+  }
   return forwardError({
     code: quota ? "QUOTA_EXHAUSTED" : rate ? "RATE_LIMITED" : auth ? "AUTH_REQUIRED" : captcha ? "UPSTREAM_CHALLENGE" : "UPSTREAM_FAILED",
-    message: captcha ? "ZCode 上游要求人机验证，请使用号池管家的过码操作" : quota ? "ZCode 当前套餐额度已用完" : auth ? "ZCode 凭据已失效" : rate ? "ZCode 上游请求受限" : "ZCode 模型上游返回错误",
+    message: clean(captcha ? "ZCode 上游要求人机验证，请使用号池管家的过码操作" : quota ? "ZCode 当前套餐额度已用完" : auth ? "ZCode 凭据已失效" : rate ? "ZCode 上游请求受限" : `ZCode 模型上游返回错误${text ? `：${text.slice(0, 160)}` : ""}`),
     category: quota ? "quota" : rate ? "rate" : auth ? "auth" : "upstream",
     scope: quota || rate || auth ? "account" : "invocation", replay: "unknown",
     retryable: !quota && !auth && !captcha && (rate || status >= 500), status: captcha ? 502 : quota ? 402 : rate ? 429 : auth ? 401 : status >= 400 && status <= 599 ? status : 502,
   });
 }
+/** 风控的文案判据只认 403/405（与示例 `risk()` 的 None 分支同口径）：
+ *  429/400 的正文里偶然出现 blocked 不该被升级成风控。 */
+function matches403ish(status) { return status === 403 || status === 405; }
 function glmModel(value) {
   const model = String(value || "").trim();
   if (!/^glm-/i.test(model) || /^GLM-/.test(model)) return model;
@@ -139,7 +174,9 @@ function createZcode(settings = {}, channel = "zcode") {
           if (!response.ok) {
             const raw = await errorDetail(response);
             let data = {}; try { data = JSON.parse(raw); } catch {}
-            const error = mappedError(response.status, data, raw);
+            // 把**本次实际发出去的那把密钥**交给错误构造：coding-plan 用模型侧 apiKey，
+            // start-plan 用账号侧 jwt。上游若把它回显进错误体，这一步就是唯一的拦截点。
+            const error = mappedError(response.status, data, raw, { token: plan === "coding-plan" ? apiKey : jwt });
             // Only a confirmed paid-plan quota response can fall back to the JWT plan.
             if (plan === "coding-plan" && jwt && planIndex + 1 < plans.length && error.category === "quota") { finalError = error; continue; }
             throw error;
@@ -155,7 +192,7 @@ function createZcode(settings = {}, channel = "zcode") {
               if (event.type === "delta") { contentSeen ||= hasContent(event.delta); yield event; }
               else if (event.type === "usage") yield { type: "usage", mode: "snapshot", usage: event.usage };
               else if (event.type === "finish") finishReason = event.reason;
-              else if (event.type === "error") throw mappedError(event.status, { code: event.code, message: event.message }, event.message);
+              else if (event.type === "error") throw mappedError(event.status, { code: event.code, message: event.message }, event.message, { token: plan === "coding-plan" ? apiKey : jwt });
             }
           }
           if (!contentSeen) throw mappedError(502, {}, "empty response");

@@ -137,7 +137,7 @@ class ProviderSession {
     record.wake?.();
   }
 
-  async invoke({ invocationId = randomUUID(), providerId, channel, model, input, grantId, deadlineAt, attempt = 1, attemptsRemaining = 0, attemptBudget = false, onReplayBarrier, idempotencyKey, requestHeaders = {}, stateScope, signal, onEvent }) {
+  async invoke({ invocationId = randomUUID(), providerId, channel, model, input, grantId, deadlineAt, attempt = 1, attemptsRemaining = 0, attemptBudget = false, onReplayBarrier, idempotencyKey, requestHeaders = {}, stateScope, signal, onEvent, firstContentMs }) {
     this.requireService(providerId, channel);
     const provider = this.providers.find(item => item.id === providerId && item.channels.includes(channel));
     assert(!provider.requiredFeatures?.includes("state-scope@1") || stateScope !== undefined, "Required execution state scope missing");
@@ -160,7 +160,26 @@ class ProviderSession {
     const remainingMs = unbounded ? null : Math.max(1, Math.floor(deadlineAt - Date.now()));
     const timeout = () => this.fail(record, failure("PLUGIN_TIMEOUT", "转发调用超过时限", { category: "network", scope: "invocation", replay: "unknown", status: 504 }));
     record.totalTimer = unbounded ? null : setTimeout(timeout, remainingMs);
-    record.firstTimer = setTimeout(timeout, Math.min(remainingMs ?? Infinity, this.firstContentMs));
+    // 首内容预算可由调用方按**本次请求规模**逐次给定（`firstContentMs` 形参）。
+    //
+    // ── 为什么必须能按次给 ────────────────────────────────────
+    // 构造期的 30s 常量对全部 channel 一刀切，超大 prompt 的 prefill 必然先被这里掐死：
+    // 实测 54 万 token 的蒸馏请求首字节 35–38s（`network/http.cjs` 的 firstByteBudgetMs
+    // 就是为这件事加的，标准链已在 `localgw/server.cjs` 接上）。插件链此前拿不到这个放宽，
+    // 表现是「思考型/超长上下文渠道稳定 30s 失败」，且 PLUGIN_TIMEOUT 的 replay=unknown
+    // 让转发层不换号也不冷却，直接把 504 交给用户。
+    //
+    // ── 为什么是参数而不是在这里自己算 ────────────────────────
+    // 本文件是 `tools/provider-sdk.cjs` 逐字节 vendored 的 5 个文件之一，
+    // 里面**不能 require 宿主侧模块**（`../network/http.cjs` 在插件包里根本不存在）。
+    // 所以判据留在宿主调用点（`localgw/extension-executor.cjs`），这里只接受一个已算好的数。
+    //
+    // ── 钳制口径 ─────────────────────────────────────────────
+    // 下限取构造值（默认 30s）：调用方给得更小时不生效，避免出现"宿主配了 30s、
+    // 某渠道实际 5s 就掐"这种更激进的行为变更；上限 10 分钟防某个调用方把请求钉死到天级。
+    const firstBudget = Number.isInteger(firstContentMs) && firstContentMs > this.firstContentMs
+      ? Math.min(firstContentMs, 600000) : this.firstContentMs;
+    record.firstTimer = setTimeout(timeout, Math.min(remainingMs ?? Infinity, firstBudget));
     this.active.set(invocationId, record); // Must exist before RPC can deliver events.
     let succeeded = false;
     try {

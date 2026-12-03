@@ -10,9 +10,12 @@ function content(delta) {
   return !!(delta?.content || delta?.reasoning_content || delta?.tool_calls?.length
     || delta?.function_call?.name || delta?.function_call?.arguments);
 }
-async function* withContentRemediation({ input, execute, reserveAttempt, signal }) {
+// `scope` 是渠道标识，只用来给降级窗口分格（degrade.cjs 模块头有为什么必须分格）。
+// **不传 = 沿用全局格**，与改造前的行为逐字一致：本模块的调用方（目前 loomy）不传也没错，
+// 但多渠道接入时必须传，否则第一家把别家一起拖进降级。
+async function* withContentRemediation({ input, execute, reserveAttempt, signal, scope }) {
   let committed = false, unsafe = false;
-  const degraded = state.active();
+  const degraded = state.active(scope);
   try {
     for await (const event of execute(degraded ? neutralize(input) : input)) {
       signal?.throwIfAborted();
@@ -28,7 +31,7 @@ async function* withContentRemediation({ input, execute, reserveAttempt, signal 
     if (!eligible) throw original;
     // Preserve original state semantics; actual second model send requires a
     // host-owned attempt reservation. No optional local retry counter fallback.
-    state.trigger();
+    state.trigger(scope);
     if (typeof reserveAttempt !== "function" || await reserveAttempt() !== true) throw original;
     signal?.throwIfAborted();
     let retryCommitted = false, retryUnsafe = false;

@@ -139,17 +139,26 @@ const KIND_SHAPE = Object.freeze({
   fatal: ["upstream", "invocation", 502, false],
 });
 
+/** 上游错误文案里的凭据剔除。机制与为什么必须做在构造对外错误之前，见
+ *  `src/execution/error-redact.cjs` 模块头（那里同时说明按长度倒序替换与挡空串的原因）。
+ *  本家具体风险点：`upstreamError` 的 message 会带着 `<上游原文>` 一路进宿主 oplog 与
+ *  请求详情界面，而上游回显请求头是最常见的写法 —— 那一刻 Authorization/refreshToken
+ *  就跟着错误文案外泄，且**只有出错那次**才发生，最难被发现。 */
+const { redactSecrets, secretValues } = require("../../execution/error-redact.cjs");
+
 /** 上游错误 → 协议错误。code 恒为字符串（`UPSTREAM_<KIND>`），并带齐 category/scope/status/retryable */
-function upstreamError(status, body, { contentSeen = false, retryAfterMs = 0 } = {}) {
+function upstreamError(status, body, { contentSeen = false, retryAfterMs = 0, secrets = null } = {}) {
   const cls = classifyWorkBuddy(status, body);
   const [category, scope, fallbackStatus, retryable] = KIND_SHAPE[cls.kind] || KIND_SHAPE.fatal;
   const rejected = Number(status) >= 400 && Number(status) < 500;
   const resetMs = Number(cls.resetMs) || (retryAfterMs > 0 ? Date.now() + retryAfterMs : 0);
   const wait = resetMs > Date.now() ? Math.min(86400000, resetMs - Date.now()) : 0;
+  // 只洗「上游给的那段原文」：本家自己拼的前缀（status/code）不含敏感信息，不必过一遍
+  const detail = cls.message ? redactSecrets(cls.message.slice(0, 200), secretValues(secrets)) : "";
   return forwardError({
     code: `UPSTREAM_${cls.kind.toUpperCase()}`,
-    message: cls.message
-      ? `WorkBuddy 上游返回 ${Number(status) || 0}（code=${cls.code}）：${cls.message.slice(0, 200)}`
+    message: detail
+      ? `WorkBuddy 上游返回 ${Number(status) || 0}（code=${cls.code}）：${detail}`
       : `WorkBuddy 上游返回 ${Number(status) || 0}，未给出错误说明`,
     category, scope,
     status: fallbackStatus || Math.min(599, Math.max(400, Number(status) || 502)),
@@ -174,12 +183,13 @@ function errorFor(status, code, message, scope = "invocation") {
 }
 
 /** 非 2xx：必须读回错误体再分类——不读 body 就等于把上游给的具体业务码整段丢掉 */
-async function httpError(response, contentSeen = false) {
+async function httpError(response, contentSeen = false, secrets = null) {
   let detail = "";
   try { detail = await errorDetail(response); } catch { /* 错误体读取失败仍按状态码分类 */ }
   const raw = Number(response.headers?.get?.("retry-after"));
   return upstreamError(response.status, detail, {
     contentSeen,
+    secrets,
     retryAfterMs: Number.isFinite(raw) && raw > 0 ? Math.min(86400000, raw * 1000) : 0,
   });
 }
@@ -285,13 +295,22 @@ function headers(channel, account, secrets, settings, { conversation = true, acc
   else result["x-no-department-info"] = "1";
   return result;
 }
-async function* invokeStream(response, signal) {
+async function* invokeStream(response, signal, secrets = null) {
   let seen = false, finish = "stop";
   for await (const raw of sse(response, signal)) {
     if (!raw || raw === "[DONE]") continue;
     let data; try { data = JSON.parse(raw); } catch { continue; }
     // 流内错误帧：HTTP 仍是 200，真实原因全在这个 error 节点里（6004/11140/11102 都在这里出现）
-    if (data.error) throw upstreamError(502, data);
+    //
+    // 判据不能只看 `error` 节点：本家还有一类帧只带业务码（`{"code":6004,"message":"…"}`
+    // 且没有 choices），只看 error 会把它当成「没有内容的正常帧」一路走到
+    // EMPTY_UPSTREAM —— 于是「模型级限流 6004」被记成「上游返回空响应」，
+    // 上层既拿不到 429 语义也拿不到重置时刻，账号该冷却也没冷却。
+    // 口径对齐示例 `wasm/workbuddy/src/errors.rs:20-23`：`code` 非 0 且非 200 即业务失败。
+    const frameCode = Number(data.code);
+    const inbandFault = !!data.error || (Number.isFinite(frameCode) && frameCode !== 0 && frameCode !== 200
+      && !Array.isArray(data.choices) && !data.usage);
+    if (inbandFault) throw upstreamError(200, data, { secrets });
     const choice = data.choices?.[0];
     if (choice?.delta && Object.keys(choice.delta).length && hasContent(choice.delta)) { seen = true; yield { type: "delta", delta: choice.delta }; }
     if (data.usage) yield { type: "usage", mode: "snapshot", usage: data.usage };
@@ -411,8 +430,8 @@ function createWorkBuddy(settings = {}) {
       }
       if (response.status === 404 || response.status === 405)
         throw upstreamError(response.status, { message: `WorkBuddy 对话端点不可用 HTTP ${response.status}` });
-      if (!response.ok) throw await httpError(response);
-      yield* invokeStream(response, ctx.signal);
+      if (!response.ok) throw await httpError(response, false, secrets);
+      yield* invokeStream(response, ctx.signal, secrets);
     } };
 }
 module.exports = { createWorkBuddy, rewrite, classifyWorkBuddy };
