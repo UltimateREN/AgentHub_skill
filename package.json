@@ -1,6 +1,6 @@
 {
   "name": "agenthub-forwarding-plugin",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "private": false,
   "license": "SEE LICENSE IN LICENSE",
   "type": "commonjs",
