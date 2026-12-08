@@ -93,17 +93,28 @@ check("5 未知错误兜底为 invocation（不冷却任何号）", () => {
 });
 
 // ── 6. 主程序侧处置链路必须认得这个码 ───────────────────────────
-const retryPolicy = require("../../AgentHub/electron/backend/localgw/retry-policy.cjs");
-const routeAssist = require("../../AgentHub/electron/backend/localgw/route-assist.cjs");
-check("6 主程序把 ACCOUNT_DISABLED 归一到账号风控档（与既有 3012 类同路径）", () => {
-  assert.strictEqual(retryPolicy.normalizeCode("ACCOUNT_DISABLED"), "account_blocked");
-});
-check("6 归一后走垫底处置（会出池让位），而不是无动作", () => {
-  assert.strictEqual(routeAssist.failureAction("ACCOUNT_DISABLED", "account"), "sunk");
-});
-check("6 非账号作用域下仍然不罚号（不受本次新增影响）", () => {
-  assert.strictEqual(routeAssist.failureAction("ACCOUNT_DISABLED", "service"), "none");
-});
+// 这两个模块属于主仓库。插件单独 clone / 单仓 CI 里没有兄弟目录，按本仓库既有约定
+// （见 packaging-feed.test.cjs）跳过并说明，不能让自测硬依赖两个本地仓库的相对位置。
+const fs = require("node:fs");
+const path = require("node:path");
+const hostRoot = path.join(__dirname, "..", "..", "AgentHub");
+const retryFile = path.join(hostRoot, "electron", "backend", "localgw", "retry-policy.cjs");
+const routeFile = path.join(hostRoot, "electron", "backend", "localgw", "route-assist.cjs");
+if (fs.existsSync(retryFile) && fs.existsSync(routeFile)) {
+  const retryPolicy = require(retryFile);
+  const routeAssist = require(routeFile);
+  check("6 主程序把 ACCOUNT_DISABLED 归一到账号风控档（与既有 3012 类同路径）", () => {
+    assert.strictEqual(retryPolicy.normalizeCode("ACCOUNT_DISABLED"), "account_blocked");
+  });
+  check("6 归一后走垫底处置（会出池让位），而不是无动作", () => {
+    assert.strictEqual(routeAssist.failureAction("ACCOUNT_DISABLED", "account"), "sunk");
+  });
+  check("6 非账号作用域下仍然不罚号（不受本次新增影响）", () => {
+    assert.strictEqual(routeAssist.failureAction("ACCOUNT_DISABLED", "service"), "none");
+  });
+} else {
+  console.log("SKIP ⑥ 未找到兄弟主仓库 AgentHub（插件单独 clone / 单仓 CI 属正常），宿主处置链路断言跳过");
+}
 
 // ── 7. 私有响应体不外泄（沿用既有约定）─────────────────────────
 check("7 对外字段里不带原始响应体", () => {
