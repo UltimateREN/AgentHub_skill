@@ -25,14 +25,17 @@ function kindOf(status, payload) {
 // 11140 同码两义：无明确限流文案时一律按账号级风控（宁可冷却，也不反复撞）
 assert.equal(kindOf(403, { code: 11140, message: "request illegal" }), "account_blocked");
 assert.equal(kindOf(403, { code: 11140, message: "" }), "account_blocked", "11140 无文案时按账号风控兜底");
-assert.equal(kindOf(403, { code: 11140, message: "rate-limiting" }), "rate");
+// 11140 带限流文案 = 模型级限流（provider.cjs 同码两义注释已明确此语义）。
+// 作用域收窄后只记账号×模型，仅 4008 套餐级才升整号；与主程序 v2.10.0 classify.cjs 同口径。
+assert.equal(kindOf(403, { code: 11140, message: "rate-limiting" }), "model_rate");
 assert.equal(kindOf(401, {}), "relogin");
 assert.equal(kindOf(400, { code: 12153 }), "relogin", "12153 是 token 过期业务码");
 assert.equal(kindOf(400, { code: 11102, message: "service info not found" }), "model_blocked");
 assert.equal(kindOf(400, { code: 11115, message: "prompt is too long" }), "prompt_too_long");
 assert.equal(kindOf(402, { code: 14001 }), "credit", "402/额度码必须归 credit 才能冷却账号");
 assert.equal(kindOf(200, { code: 6004, message: "您的使用量已超出频率限制" }), "model_rate", "6004 是模型级限流");
-assert.equal(kindOf(429, {}), "rate");
+// 没有主语的裸 429 默认只记账号×模型；4008 才升整号（与 v2.10.0 主程序「默认先记小的」同口径）
+assert.equal(kindOf(429, {}), "model_rate");
 assert.equal(kindOf(400, { code: 11128 }), "content_blocked");
 assert.equal(kindOf(400, { code: 11101 }), "bad_params");
 assert.equal(kindOf(502, {}), "server");
