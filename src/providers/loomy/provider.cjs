@@ -19,16 +19,32 @@ const { withContentRemediation } = require("../../execution/content-remediation.
 const { isContentBlock } = require("../../execution/degrade.cjs");
 
 const authCode = code => new Set(["020002", "100002"]).has(String(code || ""));
+// 账号被上游停用的业务码。停用与"登录态过期"是两件事，必须分开：
+//   · 过期可以刷新凭据自愈 → 归 auth，号池安排重新登录是对的；
+//   · 停用在人工处理前永不自愈 → 若误归 auth，号池会反复刷一个永久失效的凭据，
+//     号既不冷却也不出池，用户侧表现为"这号一直提示重新登录"。
+// 停用回执常伴随 HTTP 403，所以判定的**顺序**必须让停用先于鉴权，否则被 status 抢先收成 auth。
+const ACCOUNT_DISABLED_CODE = "100003";
+function accountDisabled(code, detail = "") {
+  return String(code || "") === ACCOUNT_DISABLED_CODE || String(detail || "").includes("账号已被停用");
+}
 function errorFor(status, code, detail = "") {
-  const content = [400, 403, 451].includes(status) && isContentBlock(detail);
-  const auth = !content && (status === 401 || status === 403 || authCode(code));
+  // 顺序：停用 → 内容拦截 → 鉴权 → 限流。
+  // 停用必须先判：它是硬业务码，而拦截判定依赖文案匹配（易碎）。二者同时命中时，
+  // "这个号被停了"是唯一可信结论——若先判拦截，会把一个永不自愈的号记成"本次提问被拒"。
+  const disabled = accountDisabled(code, detail);
+  const content = !disabled && [400, 403, 451].includes(status) && isContentBlock(detail);
+  const auth = !disabled && !content && (status === 401 || status === 403 || authCode(code));
   const rate = status === 429;
   const error = forwardError({
-    code: content ? "CONTENT_REJECTED" : auth ? "AUTH_REQUIRED" : rate ? "RATE_LIMITED" : "UPSTREAM_FAILED",
-    message: auth ? "Loomy 登录态已失效，请在号池重新登录" : rate ? "Loomy 上游请求受限" : "Loomy 模型上游返回错误",
-    category: auth ? "auth" : rate ? "rate" : "upstream",
-    scope: auth ? "account" : rate ? "account-model" : "invocation",
-    replay: content || auth || rate ? "safe" : "unknown", status: content ? status : auth ? 401 : rate ? 429 : 502,
+    code: content ? "CONTENT_REJECTED" : disabled ? "ACCOUNT_DISABLED" : auth ? "AUTH_REQUIRED" : rate ? "RATE_LIMITED" : "UPSTREAM_FAILED",
+    message: disabled ? "Loomy 账号已被上游停用，请更换账号"
+      : auth ? "Loomy 登录态已失效，请在号池重新登录" : rate ? "Loomy 上游请求受限" : "Loomy 模型上游返回错误",
+    category: disabled ? "account" : auth ? "auth" : rate ? "rate" : "upstream",
+    scope: disabled || auth ? "account" : rate ? "account-model" : "invocation",
+    // 停用类的对外状态码保持 403 原义，不改写成 401——改写成 401 就等于把"停用"重新伪装成"过期"
+    replay: content || disabled || auth || rate ? "safe" : "unknown",
+    status: content ? status : disabled ? 403 : auth ? 401 : rate ? 429 : 502,
   });
   // Classification detail stays inside the plugin; SDK serializes only the
   // validated, redacted forwardError fields, never this private response body.
@@ -188,8 +204,11 @@ function createLoomy(settings = {}) {
             const errBody = chunk.error || chunk;
             const code = errBody.code || errBody.error_code;
             const message = errBody.message || errBody.error_msg || errBody.msg;
-            if ((code && message) || authCode(chunk.code)) {
-              error = errorFor(authCode(chunk.code) ? 401 : 502, code || chunk.code, String(message || ""));
+            // 流内业务码与 HTTP 侧必须同判据：停用若只走 code 而不走 detail，
+            // 就只在"错误在 HTTP 层返回"时生效，一旦上游把停用塞进流里就又会被误收成普通故障
+            const streamDisabled = accountDisabled(code || chunk.code, message);
+            if ((code && message) || authCode(chunk.code) || streamDisabled) {
+              error = errorFor(streamDisabled ? 403 : authCode(chunk.code) ? 401 : 502, code || chunk.code, String(message || ""));
               continue;
             }
             if (error) continue;
@@ -229,4 +248,6 @@ function createLoomy(settings = {}) {
     },
   };
 }
-module.exports = { createLoomy, parseModels };
+// errorFor / accountDisabled 一并导出仅供判据自测使用（与 parseModels 同一动机）：
+// 停用与鉴权共用一个 403 入口，判定顺序若被改乱，只有直接喂组合入参才能稳定发现。
+module.exports = { createLoomy, parseModels, errorFor, accountDisabled };

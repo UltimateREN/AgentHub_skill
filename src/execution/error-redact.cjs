@@ -17,10 +17,9 @@
 // 进了宿主 oplog、进了请求详情界面、进了插件自己的诊断文件。
 // 这条链路平时完全正常，只有**出错那一次**才泄露，是典型的"查不到根因"类事故。
 //
-// ── 机制对齐示例，落点不同 ───────────────────────────────────
-// 示例 `wasm/workbuddy/src/errors.rs:102-110` 的 `clean(msg, [accessToken, refreshToken])`
-// 是在渠道内部各调一次；这里抽成公共模块，理由与本项目其它公共层一致：
-// **词表/顺序/掩码只要有两份，就一定会有渠道漏改**（本项目此前已经因为
+// ── 机制来源与落点 ───────────────────────────────────────────
+// 上游渠道普遍是在各自错误处理里内联做一次凭据剔除；这里抽成公共模块，理由与本项目
+// 其它公共层一致：**词表/顺序/掩码只要有两份，就一定会有渠道漏改**（本项目此前已经因为
 // 错误分类抄了两份而吃过口径漂移，见 src/execution/upstream-errors.cjs 的说明）。
 "use strict";
 
@@ -80,4 +79,69 @@ function secretValues(secrets) {
     .filter(value => typeof value === "string" && value.trim());
 }
 
-module.exports = { SECRET_MASK, MIN_SECRET_LEN, MAX_TEXT_LEN, redactSecrets, secretValues };
+/** 错误码可回显的最大长度：真实业务码都很短，超长的"码"基本是被塞进来的原文或 id。 */
+const MAX_CODE_LEN = 40;
+/** 达到这个长度且全由十六进制字符与连字符组成时，判定为随机标识（请求 id / trace id 的形状），
+ *  而不是业务错误码。32 位 UUID 去掉连字符后正好落在这条线之上。 */
+const ID_SHAPED_MIN_LEN = 24;
+
+/**
+ * 判断一个值是否可以**当作错误码对外回显**。
+ *
+ * 为什么必须判：上游经常把请求 id / trace id 塞进错误体的 `code` 字段（或干脆把它拼进 message）。
+ * 不经形状校验就回显，用户在界面上会看到一串无语义十六进制，运维排查时误以为那是一个新的业务码、
+ * 去查一张根本不存在的码表；更糟的是这个字符串还会进 oplog 的 err_code 列，
+ * 让按错误码聚合的统计被成千上万个"唯一码"打散，等于统计功能失效。
+ *
+ * 判据是白名单式的形状约束：必须有字母、只含码类字符、长度受限、且不能是随机 id 的形状。
+ *
+ * @param {unknown} value 候选错误码
+ * @param {object} [opts]
+ * @param {string[]} [opts.denyPrefixes] 渠道专属的本地伪码前缀（如某些渠道用 `xxx_` 表示本地校验失败，
+ *                                       它不是上游业务码，回显出去同样只会造成误解）
+ * @param {string[]} [opts.denyValues]   明确不该回显的具体值
+ * @returns {boolean}
+ */
+function isSafeErrorCode(value, opts = {}) {
+  const s = typeof value === "string" ? value : String(value == null ? "" : value);
+  if (!s || s.length > MAX_CODE_LEN) return false;
+  if (s === "0") return false;                       // 0 通常表示"成功"，作为错误码回显只会误导
+  const denyValues = opts.denyValues || [];
+  if (denyValues.includes(s)) return false;
+  const denyPrefixes = opts.denyPrefixes || [];
+  if (denyPrefixes.some(prefix => s.startsWith(prefix))) return false;
+  if (!/[A-Za-z]/.test(s)) return false;             // 纯数字/纯符号不是业务码（多为 http 状态或时间戳）
+  if (!/^[A-Za-z0-9_-]+$/.test(s)) return false;     // 含空格与标点说明它其实是句文案，不是码
+  // 全为十六进制与连字符且足够长 → 是随机标识的形状。必须排在"含字母"之后，
+  // 否则会把 `deadbeef` 这类看起来像 hex 的短码也一并拒掉（那种长度不足以构成 id 特征）。
+  if (s.length >= ID_SHAPED_MIN_LEN && /^[0-9a-fA-F-]+$/.test(s)) return false;
+  return true;
+}
+
+/**
+ * 从错误体里按候选路径取第一个**可安全回显**的业务码。
+ * 各家的错误结构不统一（云 API 风格把码藏在 `ResponseMetadata/Error/Code`，
+ * 有的用 `error.code`，有的直接 `code`/`Code`），所以给的是路径列表而不是单一字段。
+ *
+ * @param {unknown} body 已解析的错误体
+ * @param {string[]} paths 取值路径（`/a/b/c` 形式），按优先级排列
+ * @param {object} [opts] 透传给 isSafeErrorCode
+ * @returns {string} 命中则返回 trim 后的码，否则空串
+ */
+function pickErrorCode(body, paths, opts = {}) {
+  if (!body || typeof body !== "object") return "";
+  for (const path of paths || []) {
+    let node = body;
+    for (const seg of String(path).split("/").filter(Boolean)) {
+      if (node && typeof node === "object" && seg in node) node = node[seg];
+      else { node = undefined; break; }
+    }
+    if (typeof node !== "string") continue;
+    const value = node.trim();
+    if (isSafeErrorCode(value, opts)) return value;
+  }
+  return "";
+}
+
+module.exports = { SECRET_MASK, MIN_SECRET_LEN, MAX_TEXT_LEN, redactSecrets, secretValues,
+  MAX_CODE_LEN, ID_SHAPED_MIN_LEN, isSafeErrorCode, pickErrorCode };

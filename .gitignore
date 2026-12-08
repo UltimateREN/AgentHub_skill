@@ -7,3 +7,8 @@ Thumbs.db
 
 # 助手工作区（本地记忆/缓存，不入库）
 .workbuddy/
+
+# 环境与密钥
+.env
+.env.*
+!.env.example

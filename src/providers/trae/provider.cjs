@@ -3,6 +3,9 @@ const crypto = require("node:crypto");
 const { descriptor } = require("../../model-descriptor.cjs");
 const { sse } = require("../../network/sse.cjs");
 const { forwardError, hasContent } = require("../../../sdk/provider-protocol.cjs");
+// 错误码形状校验走公共模块：各渠道共用同一判据（含"随机标识不得被当成业务码"这一条），
+// 写在各 provider 里迟早漂移成"某几家认、某几家不认"。
+const { isSafeErrorCode } = require("../../execution/error-redact.cjs");
 const catalog = require("./catalog.cjs");
 const payload = require("./payload.cjs");
 const catalogs = new Map();
@@ -114,7 +117,7 @@ async function fetchCatalog(account, token, settings, ctx) {
  * 「输入过大」词表（大小写不敏感；中文原样匹配）。
  *
  * 这条判定的意义不是文案好看，而是**别冷却健康账号**：同一个超大 body 换任何
- * 账号都会被拒，把它算成账号错误会连着拖垮整条链（示例项目 trae/errors.rs 同款表）。
+ * 账号都会被拒，把它算成账号错误会连着拖垮整条链。
  */
 const INPUT_TOO_LARGE_MARKERS = Object.freeze([
   "too long", "too many tokens", "context length", "maximum context", "context window",
@@ -130,7 +133,7 @@ function tooLarge(message) {
 /**
  * Trae 的错误分类（HTTP 状态 + 流内业务码统一走这张表）。
  *
- * 码表来自实测 + 参考实现 v0.12.51：
+ * 码表来自真实错误响应取证（按码值逐一验证过处置面）：
  *   · 1005 / 4008  → 套餐或模型额度用尽（换账号，冷却）
  *   · 4001 / 4023  → 模型在当前 function 通道不可用（换通道 / 换号，不算账号坏）
  *   · 1001 / 401 / 20101 → 会话失效（重新登录）
@@ -153,9 +156,24 @@ function classifyTrae(status, code, message, seen = false) {
   return forwardError({ code: "UPSTREAM_FAILED", message: text || "Trae 上游请求失败", category: "upstream", scope: "invocation", replay, retryable: false, status: status >= 400 && status <= 599 ? status : 502 });
 }
 
-/** 兼容旧调用点：只给 HTTP 状态 / 插件码的路径按同一张表分类 */
+/** 兼容旧调用点：只给 HTTP 状态 / 插件码的路径按同一张表分类。
+ *
+ * 这里的 code **只用于回显**，不参与分类（第二参固定传 0）——分类继续按 HTTP 状态与原文走，
+ * 保持与既有调用点完全一致的行为。之所以要校验形状：上游会把请求 id / trace id 塞进
+ * code 字段，不校验就会出现三种坏结果——用户看到一串无语义十六进制、运维误把它当新业务码
+ * 去查不存在的码表、以及它进入 oplog 的 err_code 后把按错误码聚合的统计打散成每行唯一。
+ */
 function error(status, code, message) {
-  return classifyTrae(status, 0, `${code ? `[${code}] ` : ""}${message || ""}`);
+  const text = String(message || "");
+  const trimmed = String(code == null ? "" : code).trim();
+  const prefix = trimmed ? `[${trimmed}] ` : "";
+  // 已带同一前缀就不再拼第二次：链式调用会重复包裹，出现 `[1005] [1005] …` 这种既不真实
+  // 又会被当成"发生了两次错误"的文案。
+  const alreadyPrefixed = text.startsWith(prefix);
+  const shown = !alreadyPrefixed && isSafeErrorCode(trimmed, { denyPrefixes: ["trae_"], denyValues: ["local_precondition"] })
+    ? prefix
+    : "";
+  return classifyTrae(status, 0, `${shown}${text}`);
 }
 
 /** 该错误是否值得换一条目录路由（同模型在别的 function 通道）再试一次 */
@@ -220,12 +238,25 @@ function createTrae(settings = {}) {
           if (worthAnotherRoute(failure)) continue;
           throw failure;
         }
-        let seen = false, finish = "stop";
+        let seen = false, finish = "stop", badFrames = 0;
         try {
           for await (const raw of sse(response, ctx.signal)) {
             if (!raw || raw === "[DONE]") continue;
-            let data; try { data = JSON.parse(raw); } catch { continue; }
+            let data; try { data = JSON.parse(raw); } catch { badFrames += 1; continue; }
+            // 非对象帧（裸字符串/数字/null）没有 event 可言，直接跳过而不是让它冒充一次成功解析
+            if (!data || typeof data !== "object") { badFrames += 1; continue; }
             const event = data.event || data.type || "";
+            // 没有事件名、却带着非零业务码与文案的帧，就是被塞进流里的错误响应。
+            // 早先它会被当作"不认识的事件"一路跳过，最终在流结束时报成 empty response ——
+            // 真实原因（额度用尽 / 模型不可用 / 会话失效）被完全丢掉，既没冷却也没换号的正确依据。
+            if (!event) {
+              const bareCode = Number(data.code ?? data.error_code ?? 0);
+              const bareText = String(data.message || data.msg || data.error_msg || "");
+              if (bareCode && bareCode !== 200 && (bareText || data.error)) {
+                throw classifyTrae(200, bareCode, bareText || "Trae 流内返回错误", seen);
+              }
+              continue;
+            }
             const delta = {};
             if (event === "output" || event === "thought") {
               if (typeof data.response === "string") delta.content = data.response;
@@ -241,7 +272,14 @@ function createTrae(settings = {}) {
             }
           }
         } finally { try { await response.body?.cancel(); } catch { /* 流可能已关闭 */ } }
-        if (!seen) { lastError = classifyTrae(502, 0, "empty response"); if (worthAnotherRoute(lastError)) continue; throw lastError; }
+        if (!seen) {
+          // 一条有效内容都没有、期间还出现过无法解析的帧：这不是"上游返回空"，而是协议对不上
+          // （上游改版或返回了非流式内容）。分开报才能让运维知道该去看协议而不是去换号。
+          lastError = badFrames
+            ? classifyTrae(502, 0, `Trae 流式响应无法解析（${badFrames} 个事件帧不符合预期格式）`)
+            : classifyTrae(502, 0, "empty response");
+          if (worthAnotherRoute(lastError)) continue; throw lastError;
+        }
         yield { type: "finish", reason: finish };
         return;
       }
