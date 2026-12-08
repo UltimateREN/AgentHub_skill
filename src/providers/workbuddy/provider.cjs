@@ -111,11 +111,21 @@ function classifyWorkBuddy(status, body) {
   const rate = Number(status) === 429 || code === 4008 || (code >= 6000 && code <= 6008) || code === 10105 || code === 14003
     || RATE_MARKERS.some(marker => text.includes(marker));
   if (rate) {
-    // 6004 是模型级限流（换模型即可用），其余按账号级；时长优先取上游文案，取不到交给宿主退避
-    const modelLevel = code === 6004 || code === 10105;
+    // 作用域默认收窄到「账号×模型」：本家对模型日额墙回的是**没有主语**的
+    // 「您的使用量已超出频率限制，将在 … 重置」，一次报错无从断定这堵墙是记在这个号上、
+    // 还是记在这个模型上。按账号记的代价是确定的——该号其余模型一起被关到重置点，
+    // 而且换号顺延会把下一个号在同一条墙上再撞一次、再记一次，整池号逐个点名。
+    //
+    // 只有业务码本身就把主语写成"这个账号的套餐"时才升级到整号：4008 是套餐/计划级限额。
+    // 6004（换模型即可用）与 10105 这类同码族一律只记组合。
+    // 判据只用码、不用文案关键词：宿主侧通用分类已经有一份账号级措辞表，
+    // 这里再抄一份必然分叉——专有链的归因归码表，跨渠道共用的归因归宿主。
+    const accountLevel = code === 4008;
+    // 时长优先取上游文案里明写的恢复时刻；取不到就**不猜**，交给宿主按连撞次数退避，
+    // 以及由「同渠道同模型连撞不同账号」升级成渠道级共享冷却。
     const resetMs = TRANSIENT_CODES.has(code) ? Date.now() + 30000
       : parseRateResetMs(message) || 0;
-    return { kind: modelLevel ? "model_rate" : "rate", status: 429, code, message, ...(resetMs ? { resetMs } : {}) };
+    return { kind: accountLevel ? "rate" : "model_rate", status: 429, code, message, ...(resetMs ? { resetMs } : {}) };
   }
   if (Number(status) >= 500) return { kind: "server", status: 502, code, message };
   return { kind: "fatal", status: httpStatus, code, message };
