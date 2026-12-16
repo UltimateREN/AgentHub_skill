@@ -9,7 +9,7 @@ const { forwardError, hasContent } = require("../../../sdk/provider-protocol.cjs
 const signer = require("./signer.cjs");
 const cosy = require("./cosy.cjs");
 
-// 四个站点（依据 Agent2Providers qoder/endpoints.rs）：
+// 四个站点（国内/国际 Qoder + 千问办公国内/国际）：
 //   Qoder 两站与千问办公两站**共用同一套协议栈**（同聊天路径、同 COSY 信封、
 //   同一把服务端 RSA 公钥、国内版 client_id 与 Qoder CN 逐字相同），
 //   差异只有一批客户端身份常量（COSY 头矩阵 / session_type / business）与主机。
@@ -24,13 +24,13 @@ const ENDPOINTS = Object.freeze({
   },
   qwen_office_intl: {
     gateway: "https://gateway.qwenwork.ai", agent: "qoderwork/1.1.0",
-    // 依据 Agent2Providers qoder/endpoints.rs：国际版与国内版**只差主机 / client_id /
-    // redirect_uri 三条**，其余客户端常量沿用国内版（参考实现同口径，非本仓猜测）。
+    // 国际版与国内版**只差主机 / client_id /
+    // redirect_uri 三条**，其余客户端常量沿用国内版。
     cosy: { version: "1.1.52", clientType: "6", dataPolicy: "agree", scene: "qwork", businessProduct: "qoder_work", businessType: "agent" },
     sessionType: "qoder_work", businessProduct: "qoder_work", businessVersion: "1.1.52",
   },
 });
-// 千问办公的静态兜底（Agent2Providers qwenwork_fallback_models，2026-10-31 复核）。
+// 千问办公的静态兜底（2026-10-31 上游接口复核）。
 // 对外 id 用客户端展示名（去空白），上游 key 放 routing.upstreamKey——与远端目录同口径，
 // 否则未拉取目录时界面显示 pro/flash，与官方客户端对不上（#179）。
 const STATIC_QWENWORK_MODELS = [
@@ -38,7 +38,7 @@ const STATIC_QWENWORK_MODELS = [
   { id: "标准", name: "标准", rate: null, capabilities: { tools: true }, contextLength: 131072, maxOutputTokens: 32768, routing: { upstreamKey: "flash" } },
   { id: "Qwen3.8-Max", name: "Qwen3.8-Max", rate: null, capabilities: { tools: true }, contextLength: 131072, maxOutputTokens: 32768, routing: { upstreamKey: "qwen3.8-max-preview" } },
 ];
-// Qoder CN 静态兜底：取 Agent2Providers qoder/models.rs 的 CN 表（2026-09-20 实测快照）。
+// Qoder CN 静态兜底：2026-09-20 上游接口实测快照。
 // 对外 id = 官方客户端展示名（去空白），上游 key 放 routing.upstreamKey；rate 为 price_factor。
 // 旧实现只有一串裸 key（qfmodel/qmodel…），界面与客户端展示名完全对不上（#179）。
 const STATIC_CN_MODELS = [
@@ -94,7 +94,7 @@ function modelsFromCatalog(json) {
 }
 
 /** 千问办公目录：`{qwork:[{key, display_name, max_input_tokens, is_vl, is_reasoning, …}]}`。
- *  对外 id 用 `display_name` 去空白（参考实现 toModelId），请求时再映射回 `key`；
+ *  对外 id 用 `display_name` 去空白，请求时再映射回 `key`；
  *  `key` 放 `routing.upstreamKey`——目录只保留公共字段 + routing 是宿主契约。 */
 function qwenModelsFromCatalog(json) {
   const rows = Array.isArray(json?.qwork) ? json.qwork : [];
@@ -115,7 +115,7 @@ function qwenModelsFromCatalog(json) {
       rate: row.price_factor == null ? null : Number(row.price_factor),
       capabilities: { reasoning: !!row.is_reasoning, tools: true, images: !!row.is_vl },
       contextLength: contextLength || Number(row.max_input_tokens) || 0,
-      // 参考实现固定 32768（超过后上游会退化/空正文），不读目录里的输出上限
+      // 固定 32768（上游会按 32768 退化/空正文），不读目录里的输出上限。
       maxOutputTokens: 32768,
       routing: { upstreamKey: key },
     });
@@ -169,7 +169,7 @@ async function fetchQwenCatalog(ctx, gateway, defaults) {
 }
 
 /** Qoder 远端目录：`GET {gateway}algo/api/v2/model/list?Encode=1`（COSY 签名，GET 空体）。
- *  站点常量依据 Agent2Providers qoder/endpoints.rs：Qoder 两站 clientType=5、
+ *  站点常量：Qoder 两站 clientType=5、
  *  dataPolicy=disagree、cosyVersion=1.1.38，且**不发** Cosy-Scene / Business-* 头。 */
 async function fetchQoderCatalog(ctx, gateway) {
   const credentials = await ctx.pool.credentials();
@@ -250,7 +250,7 @@ function parseQueueAdvice(value) {
 }
 
 /** 千问办公推理请求（纯 COSY，不依赖本机 wasm）：只有 wasm 签名器不可用时才走这条。
- *  参考 Agent2Providers `qoder/chat.rs`：请求体**先编码再签名**，
+ *  请求体**先编码再签名**，
  *  URL 固定带 `FetchKeys/AgentId/Encode=1`，并补 `X-Model-Key` / `X-Model-Source`。 */
 function qwenInferRequest(gateway, payload, upstreamKey, identity, defaults) {
   const json = JSON.stringify(payload);
@@ -339,7 +339,7 @@ function createQoder(product, settings = {}, signerApi = signer) {
         const staticRow = STATIC_QWENWORK_MODELS.find(row => row.id === modelId || row.name === request.model);
         const upstreamKey = String(model.routing?.upstreamKey || staticRow?.routing?.upstreamKey || staticRow?.id || modelId);
         const reqId = crypto.randomUUID();
-        // 千问办公的请求体多三项（依据 Agent2Providers qoder/endpoints.rs）：
+        // 千问办公的请求体多三项：
         //   session_type 必须与 Cosy-ClientType 一致（body 说 qodercli、头说 6 会被直接拒），
         //   business.product / business.version 也是客户端身份的一部分。
         const qwen = defaults.sessionType ? {

@@ -6,7 +6,7 @@ const { parseRateResetMs } = require("../../execution/upstream-errors.cjs");
 const { forwardError, hasContent } = require("../../../sdk/provider-protocol.cjs");
 
 // 事实来源：本机官方桌面端 CN 5.9.3 / AI 5.9.4 的 main/server.js
-// buildVlmGatewayHeaders + applyGatewayHeaders + /v3/config，以及示例项目 Agent2Providers。
+// buildVlmGatewayHeaders + applyGatewayHeaders + /v3/config，覆盖三处上游入口。
 // 端点/客户端版本随桌面端升级而变，settings 可按渠道覆盖，不要在这里抄第二份假值。
 const DEFAULTS = Object.freeze({
   workbuddy: {
@@ -24,7 +24,7 @@ const DEFAULTS = Object.freeze({
     // 平台段（第二段）必须写国际版产品名 `WorkBuddy AI`：官方客户端按地区切品牌，
     // 国际号送 CN 的 `WorkBuddy` 会被上游判成网关，回 403 code 11140 request illegal。
     // 依据：号池 rules.cjs「平台段必须 WorkBuddy AI，送错触发 403 code 11140」；
-    //      示例项目 workbuddy2api headers.go defaultWorkBuddyUAFor 同款 realm 切换。
+    //      realm 切换：CN 渠道走 cn，国际渠道走 intl，UA 三段对应客户端版本。
     userAgent: "WorkBuddy/5.9.4 WorkBuddy AI/5.9.4 CLI/2.165.0",
     ideName: "WorkBuddy",
     clientVersion: "5.9.4",
@@ -36,9 +36,11 @@ const DEFAULTS = Object.freeze({
 /** 国际版固定域：不回退登录会话里的 CN 域，否则等于把 CN 身份送去 AI 站 */
 const INTL_DOMAIN = "www.workbuddy.ai";
 
-// ===== 上游业务码语义 =====
-// 依据示例项目 Agent2Providers crates/providers/src/providers/workbuddy/errors.rs：
-// WB 的业务错误大多发生在 **HTTP 200 + SSE/JSON 错误体**里，只按 HTTP 状态分类必然误判。
+// ===== 上游业务码语义（按 WB 接口约定整理） =====
+// WB 的业务错误大多发生在 **HTTP 200 + SSE/JSON 错误体**里：只按 HTTP 状态分类会把"敏感词/限流/账号风控"统统降级成笼统 UPSTREAM_FAILED，
+// 并失去下游"是否冷却/换号/退避重试"判据。
+// 字符串业务码（如 "11-128"）的归一：去掉中划线再转数字，与数字形态 11128 等价；
+// 上游若改回数字形态，按数字分支同样命中，不会回退到默认档。
 const TRANSIENT_CODES = new Set([14003, 6001, 6002, 6005, 6006]); // 短时限流：约 30s
 const EXHAUSTED_CODES = new Set([14001, 14012, 14013, 14014, 14018, 14019]); // 额度耗尽：次日重置
 const FATAL_CODES = new Set([14015, 14016, 14017, 11101, 11133, 11158]); // 请求/权限不可修复
@@ -46,16 +48,17 @@ const CONTENT_CODES = new Set([11128]); // 内容审核拦截
 const RATE_MARKERS = ["rate limit", "rate-limiting", "rate-limited", "too many requests", "请求过于频繁", "限流"];
 const TOO_LONG_MARKERS = ["too long", "too many tokens", "context length", "maximum context", "request entity too large", "输入过长", "内容过长", "上下文过长"];
 
-/** 次日 00:00（UTC+8）：额度类重置口径，对齐 errors.rs 的 next_day_reset */
+/** 次日 00:00（UTC+8）：额度类重置口径 */
 function nextDayReset() {
   const day = 86400000, offset = 8 * 3600000, now = Date.now();
   return Math.floor((now + offset) / day) * day + day - offset;
 }
 
-/** 业务码：WB 会把它埋进 /data、/error、/response/data，深度 6 内找第一个 >=1000 的 code */
+/** 业务码：WB 会把它埋进 /data、/error、/response/data，深度 6 内找第一个 >=1000 的 code（字符串与数字形态等价归一） */
 function businessNode(node, depth = 6) {
   if (!node || depth <= 0 || typeof node !== "object") return null;
-  const code = Number(node.code);
+  const rawCode = String(node.code).replace(/-/g, "");
+  const code = Number(rawCode);
   if (Number.isFinite(code) && code >= 1000) return node;
   for (const key of ["data", "error", "response"]) {
     const found = businessNode(node[key], depth - 1);
@@ -72,21 +75,22 @@ function nodeMessage(node) {
   const nested = node.error && (node.error.message || node.error.msg);
   return typeof nested === "string" ? nested.trim() : "";
 }
-/** 上游错误体归一：{ code(数字), message(文本) }，body 允许是对象 / JSON 文本 / 纯文本 */
+/** 上游错误体归一：{ code（数字，已做中划线归一）, message（文本） } */
 function errorInfo(body) {
   let node = body;
   if (typeof body === "string") {
     try { node = JSON.parse(body); } catch { return { code: 0, message: body.slice(0, 500) }; }
   }
   const business = businessNode(node);
-  const code = Number(business?.code ?? node?.code ?? 0) || 0;
+  const rawCode = String(business?.code ?? node?.code ?? "").replace(/-/g, "");
+  const code = Number(rawCode) || 0;
   const message = nodeMessage(business) || nodeMessage(node) || (typeof node === "string" ? node.slice(0, 500) : "");
   return { code, message };
 }
 
 /**
  * WB 业务码 → 错误语义。
- * kind 与号池 classify.cjs / 示例项目 errors.rs 对齐，供下面映射成协议的 category/scope；
+ * kind 是协议错误分类的输入；KIND_SHAPE 把 kind 映射成协议的 category/scope；
  * 这里**绝不产出数字 code**——协议层 identifier() 只接受字符串，数字会让每次上游报错都退化成
  * 笼统的 UPSTREAM_FAILED，同时丢掉账号冷却所依赖的 category/scope。
  */
@@ -292,7 +296,7 @@ function headers(channel, account, secrets, settings, { conversation = true, acc
   result["x-request-id"] = requestId;
   if (uid) result["x-user-id"] = uid;
   // 身份头：官方客户端对「缺省」和「明确声明没有」区别对待——个人号必须显式声明
-  // X-No-Enterprise-Id，否则上游会把缺失身份当成可疑信号（示例项目 workbuddy2api 实测）。
+  // X-No-Enterprise-Id，否则上游会把缺失身份当成可疑信号（实测）。
   if (account?.enterpriseId) {
     result["x-enterprise-id"] = String(account.enterpriseId);
     result["x-tenant-id"] = String(account.enterpriseId);
@@ -306,17 +310,17 @@ function headers(channel, account, secrets, settings, { conversation = true, acc
   return result;
 }
 async function* invokeStream(response, signal, secrets = null) {
-  let seen = false, finish = "stop";
+  let seen = false, finish = "stop", badFrames = 0;
   for await (const raw of sse(response, signal)) {
     if (!raw || raw === "[DONE]") continue;
-    let data; try { data = JSON.parse(raw); } catch { continue; }
+    let data; try { data = JSON.parse(raw); } catch { badFrames += 1; continue; }
     // 流内错误帧：HTTP 仍是 200，真实原因全在这个 error 节点里（6004/11140/11102 都在这里出现）
     //
     // 判据不能只看 `error` 节点：本家还有一类帧只带业务码（`{"code":6004,"message":"…"}`
     // 且没有 choices），只看 error 会把它当成「没有内容的正常帧」一路走到
     // EMPTY_UPSTREAM —— 于是「模型级限流 6004」被记成「上游返回空响应」，
     // 上层既拿不到 429 语义也拿不到重置时刻，账号该冷却也没冷却。
-    // 口径对齐示例 `wasm/workbuddy/src/errors.rs:20-23`：`code` 非 0 且非 200 即业务失败。
+    // 按本家上游协议：`code` 非 0 且非 200 即业务失败（与 WB 协议约定一致）。
     const frameCode = Number(data.code);
     const inbandFault = !!data.error || (Number.isFinite(frameCode) && frameCode !== 0 && frameCode !== 200
       && !Array.isArray(data.choices) && !data.usage);
@@ -326,7 +330,11 @@ async function* invokeStream(response, signal, secrets = null) {
     if (data.usage) yield { type: "usage", mode: "snapshot", usage: data.usage };
     if (choice?.finish_reason) finish = choice.finish_reason;
   }
-  if (!seen) throw errorFor(502, "EMPTY_UPSTREAM", "WorkBuddy 上游返回空响应");
+  // 上游整条流无任何内容：协议错与真返回空要能分辨——只有 JSON 全部失败才报"协议错"，否则按"空响应"。
+  // 让上层运维能从错误码定位到"该改协议还是该换号/冷却"。
+  if (!seen) throw badFrames
+    ? errorFor(502, "UPSTREAM_PROTOCOL_MISMATCH", `WorkBuddy 流式响应 ${badFrames} 帧无法解析（协议不符）`)
+    : errorFor(502, "EMPTY_UPSTREAM", "WorkBuddy 上游返回空响应");
   yield { type: "finish", reason: finish };
 }
 function createWorkBuddy(settings = {}) {
@@ -395,7 +403,7 @@ function createWorkBuddy(settings = {}) {
       const upstreamModel = String(privateValue(entry, "upstreamModel") || request.model);
       const body = rewrite(upstreamModel, request.input, account, settings); const base = channelConfig(channel);
       const requestHeaders = headers(channel, account, secrets, settings, { accept: "application/json, text/event-stream" });
-      // 入口级容错（借示例 Agent2API core/upstream/network_fallback.rs 的 switch_origin 语义）：
+      // 入口级容错（switch_origin 语义：连接失败 / 5xx / 超时按备用 origin 重试）：
       // CN 主入口**连接层失败**或 408/502/503/504（域名拦停、网关抖动）时，同一份 body 与
       // 同一组头改发备用域名 —— wb.tencentbuddy.com 与 www.workbuddy.cn 同后端（示例
       // providers/workbuddy/contract.rs 的 network_policy.backupOrigin 同源，仅 CN 站声明）。

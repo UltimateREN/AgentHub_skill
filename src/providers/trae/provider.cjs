@@ -1,7 +1,7 @@
 "use strict";
 const crypto = require("node:crypto");
 const { descriptor } = require("../../model-descriptor.cjs");
-const { sse } = require("../../network/sse.cjs");
+const { sseEvents } = require("../../network/sse.cjs");
 const { forwardError, hasContent } = require("../../../sdk/provider-protocol.cjs");
 // 错误码形状校验走公共模块：各渠道共用同一判据（含"随机标识不得被当成业务码"这一条），
 // 写在各 provider 里迟早漂移成"某几家认、某几家不认"。
@@ -205,8 +205,8 @@ function createTrae(settings = {}) {
       }
       const modelEntry = catalog.findModel(currentCatalog?.models, request.model);
       // 候选路由：Max 变体只认它自己那条；普通模型按目录顺序把所有 function 通道都试一遍。
-      // 上游的 4001/4023 是「这个模型在这条通道不可用」而不是「账号坏了」—— 只试第一条
-      // 会把一次可救的调用报成失败（示例项目 trae/errors.rs 的 retry_route 同款口径）。
+      // 上游的 4001/4023 是「这个模型在这条通道不可用」而不是「账号坏了」——只试第一条
+      // 会把一次可救的调用报成失败，故按候选路由逐条重试。
       const routes = modelEntry
         ? (modelEntry.maxOf ? [modelEntry.route] : (Array.isArray(modelEntry.routes) && modelEntry.routes.length ? modelEntry.routes : []))
         : [];
@@ -240,12 +240,16 @@ function createTrae(settings = {}) {
         }
         let seen = false, finish = "stop", badFrames = 0;
         try {
-          for await (const raw of sse(response, ctx.signal)) {
+          for await (const frame of sseEvents(response, ctx.signal)) {
+            const raw = frame.data;
             if (!raw || raw === "[DONE]") continue;
             let data; try { data = JSON.parse(raw); } catch { badFrames += 1; continue; }
-            // 非对象帧（裸字符串/数字/null）没有 event 可言，直接跳过而不是让它冒充一次成功解析
+            // 非对象帧（裸字符串/数字/null）没有 event 可言，直接跳过而不是让它冒充一次成功解析；
+            // 例外：裸字符串是 [DONE]/哨兵形态，已在上一行过滤。
             if (!data || typeof data !== "object") { badFrames += 1; continue; }
-            const event = data.event || data.type || "";
+            // 事件名以 SSE 帧头 `event:` 为准（命名事件型上游的协议约定），
+            // 仅当帧头缺名时才回落 JSON 自带的 event/type，载荷值不覆盖帧头名。
+            const event = frame.event || data.event || data.type || "";
             // 没有事件名、却带着非零业务码与文案的帧，就是被塞进流里的错误响应。
             // 早先它会被当作"不认识的事件"一路跳过，最终在流结束时报成 empty response ——
             // 真实原因（额度用尽 / 模型不可用 / 会话失效）被完全丢掉，既没冷却也没换号的正确依据。

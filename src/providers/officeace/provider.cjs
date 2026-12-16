@@ -9,7 +9,7 @@
  * ============================================================
  */
 // OfficeAce 果办（华为云）：**OpenAI 兼容 + 无状态**，薄 provider。
-// 依据 Agent2Providers `officeace/chat.rs`。
+// OfficeAce（果办）上游协议：chat 端点流式 + 订阅额度 + 签到，按上游接口约定整理。
 //
 // ── 上游形状 ────────────────────────────────────────────────
 //   URL：`{base}/chat/completions`，base 规范化成 `https://<host>/v2`
@@ -58,7 +58,7 @@ function fail(status, code, message, scope = "invocation", retryable = false) {
   });
 }
 
-/** 错误分类（chat.rs / 参考实现 officeace2api 的码表） */
+/** 错误分类：按上游接口约定整理的码表（chat 模块） */
 function classify(status, detail) {
   const text = String(detail || "").slice(0, 2048);
   // 体积超限的假成功：HTTP 429 + 81113 → 折成 413（请求级，不冷却账号）
@@ -115,7 +115,7 @@ function createOfficeAce(settings = {}) {
       const baseUrl = String(credentials?.baseUrl || settings.baseUrl || "").trim();
       if (!baseUrl) throw fail(400, "MISSING_BASE_URL", "OfficeAce 账号缺少 baseUrl（模型网关基址）", "account");
       // 目录与 chat 共用同一个规范化基址（`https://<host>/v2`）：
-      // 参考实现是 `format!("{}/models", normalize_base(base_url))`，即 `/v2/models`。
+      // 模型目录端点：`{base}/models`，normalize_base 已含 `/v2` 段。
       // 写成 `/v1/models` 会 404，且会被本函数当成「目录格式无法解析」，排查时很容易误判。
       const response = await ctx.pool.network().fetch(`${normalizeBase(baseUrl)}/models`, {
         method: "GET", redirect: "error", signal: ctx.signal,

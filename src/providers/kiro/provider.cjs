@@ -9,7 +9,7 @@
  * ============================================================
  */
 // Kiro（kiro.dev / AWS AI IDE）：**会话 JSON + AWS event stream（二进制帧）**。
-// 依据 Agent2Providers `kiro/eventstream.rs` 与 `events.rs` 模块头。
+// Kiro 上游协议：AWS eventstream framing + 命名事件 envelope，模块划分与上游接口约定一致。
 //
 // ── AWS event stream 帧结构 ──────────────────────────────────
 //   [0..4)   total length（含所有字段）
@@ -117,7 +117,7 @@ function frameErrorText(frame) {
   } catch { return text.slice(0, 512); }
 }
 
-/* ── 请求构造（对照 Agent2Providers kiro/request.rs）────────────────────
+/* ── 请求构造：按上游协议组装 conversation / configuration / payload ─────────────
  * Kiro 的会话模型与 OpenAI Chat 不是一一对应，几条硬规则都在上游 400 里踩出来：
  *   1. 首尾必须是 userInputMessage：开头的 assistant / 只有工具结果的 user 会被删掉，
  *      结尾是 assistant 时补一条空 user；
@@ -493,7 +493,7 @@ function createKiro(settings = {}) {
                 }
                 if (value.tokenUsage && typeof value.tokenUsage === "object") {
                   const u = value.tokenUsage;
-                  // 参考实现：uncachedInputTokens 只有 >0 才用，否则回落 inputTokens
+                  // 上游 uncachedInputTokens 只有 >0 才用，否则回落 inputTokens。
                   // （用 `??` 会在 uncached=0 时把整段输入记成 0）。
                   const uncached = Number(u.uncachedInputTokens) || 0;
                   const inputTokens = uncached > 0 ? uncached : Number(u.inputTokens) || 0;

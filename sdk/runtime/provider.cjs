@@ -180,7 +180,7 @@ class ProviderRuntime {
       // SSE 相邻两块之间的静默（深思考段）只受本次调用总时限与宿主自己的首包/空闲计时器
       // 约束，**不能**套控制类 RPC 的 10 秒上限——否则慢首包与长思考段会先被 SDK 掐死，
       // 错误还会以未分类的协议失败上抛（换号/退避全失效）。deadline 为 Infinity（无总时限）
-      // 时不挂超时，靠 signal 收口（与示例 Agent2API bodyTimeout:0 同口径）。
+      // 数据面长流式响应不设整体超时、靠 signal 收口，避免客户端取消前被网关误断。
       const budgetMs = Math.max(1, deadline - Date.now());
       const timeoutMs = method.startsWith("pool.network.") ? budgetMs : Math.min(10000, budgetMs);
       try { return await this.peer.call(method, { grantId, ...extra }, { signal, timeoutMs }); }

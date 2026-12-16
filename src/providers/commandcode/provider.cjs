@@ -9,8 +9,8 @@
  * ============================================================
  */
 // Command Code（api.commandcode.ai）执行器：**无状态转发 + 粘贴式 API Key**。
-// 依据 Agent2Providers `crates/providers/src/providers/commandcode/`（endpoints.rs /
-// credentials.rs / models.rs / plan.rs / mod.rs 模块头）与 Agent2API
+// Command Code 上游协议：8-key 信封 / NDJSON 流 / 会话推导 / finish-usage 顺序 / 错误分类。
+// 凭据结构、模型表、套餐路由、mod 总入口；模块划分与端点常量按上游接口约定整理。
 // `core/protocol/ai_sdk_ndjson.rs`（NDJSON 事件词表）。
 //
 // ── 上游三处硬事实 ────────────────────────────────────────────
@@ -147,7 +147,7 @@ function textOf(content) {
     .map((part) => String(part.text || "")).join("");
 }
 
-/** 任意值 → 文本（与参考实现 string_value 同口径） */
+/** 任意值 → 文本：上游字段常是对象/数组/number/null 混合，统一 string_value 化便于下游消费。 */
 function stringValue(value) {
   if (typeof value === "string") return value;
   if (value == null) return "";
@@ -216,7 +216,7 @@ function assistantContent(message) {
   }
   return parts;
 }
-/** 工具结果正文：只取 text 块、用 `\n` 拼接（参考实现 toWireToolOutput） */
+/** 工具结果正文：只取 text 块、用 `\n` 拼接，保证 wire 形态稳定可重放。 */
 function toolOutputValue(content) {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {

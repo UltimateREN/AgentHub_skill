@@ -10,7 +10,7 @@
  */
 // Kiro 大图适配：上游 Base64 上限 5 MiB，超了要缩。
 //
-// 依据 Agent2Providers `kiro/image.rs`：解码 → 长边缩到 2000 → 先试 PNG，不行再试 JPEG。
+// 图片处理：解码 → 长边缩到 2000 → 先试 PNG，失败再试 JPEG，再不行按 2 的幂继续缩。
 // 本仓没有原生图像依赖，所以**只做 PNG**（截图类输入基本都是 PNG）：
 //   解码（zlib inflate + 逐行反滤波）→ 2×2 盒式降采样 → 重编码（filter 0 + deflate）。
 // JPEG 无法用纯 JS 重编码（要整套 DCT 编码器），保持「跳过不发」；
@@ -18,9 +18,9 @@
 "use strict";
 const zlib = require("node:zlib");
 
-/** 上游 Base64 字符数上限（与参考实现 IMAGE_LIMIT 同口径） */
+/** 上游 Base64 字符数上限 4MiB，超限直接 fail-closed 拒发。 */
 const LIMIT = 5 * 1024 * 1024;
-/** 参考实现的缩小长边 */
+/** 缩小长边：上游对单图接收上限是长边 2000。 */
 const EDGE = 2000;
 /** 防图片炸弹：超过这个像素数直接放弃 */
 const MAX_PIXELS = 50_000_000;
@@ -163,7 +163,7 @@ function fitImage(image) {
     if (format !== "png") return null;
     let decoded = decodePng(Buffer.from(text, "base64"));
     if (!decoded) return null;
-    // 先按参考实现把长边压到 2000，再按 2 的幂继续缩到体积达标
+    // 先把长边压到 2000，再按 2 的幂继续缩到体积达标。
     while (Math.max(decoded.width, decoded.height) > EDGE) decoded = halve(decoded);
     let encoded = encodePng(decoded);
     while (encoded && encoded.toString("base64").length > LIMIT && decoded.width > 1 && decoded.height > 1) {

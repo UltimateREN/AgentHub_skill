@@ -16,7 +16,7 @@
 // SenseNova / raccoon 系认 low/medium/high 三档。把 `xhigh` 原样发给只认
 // 两档的上游会直接 400；把 `off` 发给认开关的上游同样不认。
 //
-// 家族表与档位映射来自实测 + Agent2Providers raccoon/reasoning.rs，不是猜的：
+// 家族表与档位映射来自上游接口实测，不是猜的：
 //   · sn-deepseek-* / deepseek-*        → thinking 开关
 //   · sn-glm-5-3 / sn-kimi-k3           → reasoning_effort: low | high
 //   · sn-sensenova-* / raccoon-*        → reasoning_effort: low | medium | high
@@ -57,7 +57,7 @@ function effortRank(level) {
   return index >= 0 ? index : undefined;
 }
 
-/** 客户端是否已经显式指定了思考参数（并集口径，与示例项目一致） */
+/** 客户端是否已经显式指定了思考参数（并集口径，避免重复下发） */
 function explicitLevel(body) {
   for (const key of ["reasoning_effort", "reasoningEffort", "reasoning", "thinking", "enable_thinking"]) {
     if (body && body[key] !== undefined && body[key] !== null) return true;

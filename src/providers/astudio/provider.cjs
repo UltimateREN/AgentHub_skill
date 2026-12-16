@@ -9,7 +9,7 @@
  * ============================================================
  */
 // AStudio（科大讯飞 Astron Studio）：**OpenAI Responses 协议**，插件自己做翻译层。
-// 依据 Agent2Providers `astudio/responses.rs` 与 `chat.rs` 模块头。
+// AStudio（科大讯飞 Astron Studio）：上游是 OpenAI Responses 协议，本插件自行翻译为标准协议帧下发，避免与宿主侧翻译层重复实现。
 //
 // ── 为什么入站 Chat、出站 Responses ────────────────────────
 // 桌面端写进 acode 内核的是 `wire_api = responses`，直连

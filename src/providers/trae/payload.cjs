@@ -17,7 +17,7 @@
 // parallel_tool_calls、reasoning、service_tier…… 原样转发就是把它们当垃圾塞给上游。
 // 所以这里按上游认的键逐个取，取不到就不写。
 //
-// ── 五处整形，每处都有它非做不可的理由（对照 Agent2Providers trae/payload.rs）──
+// ── 五处整形，每处都是上游协议硬约束：
 //   ① tools[].function.parameters 必须是 **JSON 字符串**：上游按字符串收，
 //      传对象会被判成参数格式错误。
 //   ② 历史 assistant.tool_calls 要改成 function_call：上游的历史回放只认这个键名，

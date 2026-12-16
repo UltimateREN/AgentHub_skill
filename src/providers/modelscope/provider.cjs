@@ -4,7 +4,7 @@ const { descriptor } = require("../../model-descriptor.cjs");
 const { forwardError } = require("../../../sdk/runtime/provider.cjs");
 const { hasContent } = require("../../../sdk/provider-protocol.cjs");
 
-// 两站各一个推理基址（依据 Agent2Providers modelscope/region.rs）：
+// 两站各一个推理基址（国际/国内账号体系与端点独立）：
 //   CN   https://api-inference.modelscope.cn/v1
 //   INTL https://api-inference.modelscope.ai/v1
 // 两站账号体系独立，key 不能混用，故按 channel 取值而不是运行时可覆盖。

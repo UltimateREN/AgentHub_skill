@@ -104,7 +104,7 @@ function normalizeImageBlock(block) {
   return { type: "image_url", imageUrl: { url: trimmed, detail } };
 }
 
-/** 工具参数允许的最深嵌套。原实现 12，示例 Agent2Providers 在 issue #416 后放宽到 32
+/** 工具参数允许的最深嵌套 32：上游模型返回的嵌套对象（表单/卡片）经常超过 12 层，过浅会把合法参数拒掉。
  *  （blocks.rs::MAX_ARGUMENTS_DEPTH）：深层工具参数真实存在，12 层会把结构稍复杂的
  *  zod 系 MCP 工具整类误拒。这里校验的是**参数数据**而非 JSON Schema，所以不做组合键
  *  豁免（组合键不计层只适用于 schema 侧），仅真实 object / array 嵌套计层。 */

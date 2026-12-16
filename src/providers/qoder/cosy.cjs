@@ -9,7 +9,7 @@
  * ============================================================
  */
 // COSY 请求签名（纯 Node crypto，无 wasm / 无新依赖）。
-// 依据 Agent2Providers `qoder/cosy.rs`（其正确性已与 Node crypto 逐字节对拍）：
+// Qoder / 千问办公共用的 COSY 签名算法：
 //   1. 身份 JSON → AES-128-CBC（key = iv = 16 字符一次性密钥）→ base64 `info`；
 //   2. 同一把一次性密钥用服务端 RSA 公钥（PKCS#1 v1.5）加密 → base64 `cosyKey`；
 //   3. {version, requestId, info, cosyVersion, ideVersion} → base64 `payload`；
@@ -91,7 +91,7 @@ function buildAuthHeaders({ url, body, identity, site }) {
   const machineId = String(identity?.machineId || "");
   const aesKey = crypto.randomBytes(12).toString("base64url").slice(0, 16);
   if (aesKey.length !== 16) throw new Error("COSY：无法生成签名密钥");
-  // 键顺序照抄参考实现：uid / security_oauth_token / name / aid / email
+  // 签名 payload 字段固定顺序：uid / security_oauth_token / name / aid / email，乱序会签名校验失败。
   const userInfo = JSON.stringify({ uid, security_oauth_token: token, name, aid: "", email });
   const info = aes128CbcBase64(aesKey, Buffer.from(userInfo, "utf8"));
   const cosyKey = rsaEncryptBase64(aesKey);

@@ -18,7 +18,7 @@ const DEFAULTS = Object.freeze({
   appVersion: "4.1.10", platform: "win32-x64", sourceTitle: "cli", billingBase: "https://zcode.z.ai/api/v1/zcode-plan",
 });
 // 国际版与 CN 同一份 zcode 控制面（zcode.z.ai），仅推理平面与账号体系分地区。
-// 依据 Agent2Providers zcode/region.rs：INTL 推理平面只有 api.z.ai 一路（无 bigmodel 并存域）。
+// INTL 推理平面只有 api.z.ai 一路（无 bigmodel 并存域）：
 const INTL_DEFAULTS = Object.freeze({
   zaiAnthropicBase: "https://api.z.ai/api/anthropic",
   bigmodelAnthropicBase: "", // 国际版无 bigmodel 并存推理平面
@@ -30,7 +30,7 @@ const INTL_DEFAULTS = Object.freeze({
  * ZCode 的模型清单（静态表，两地共用）。
  *
  * 为什么是静态表：上游没有「列模型」的公开接口 —— 编码套餐的可用模型由客户端内置
- * 目录决定（参考实现同样硬编码成常量并在注释里写「新模型发布时更新这张表」）。
+ * 目录决定：硬编码成常量，新模型发布时手动更新这张表。
  * 所以这里不假装 refresh：`listModels` 无论 force 与否都返回这张表。
  *
  * 与旧实现的差别（旧表只有 GLM-5.3 / GLM-5.3-Flash / GLM-5.2 三条）：
@@ -65,7 +65,7 @@ function mappedError(status, data, raw, secrets = null) {
   const quota = status === 402 || [1005, 1113].includes(code) || /insufficient|quota exhausted|balance|余额不足|额度|recharge/i.test(text);
   const rate = status === 429 || [3002, 3008, 3009, 3010].includes(code);
   const captcha = code === 3007 || /captcha|verify/i.test(text);
-  // **3012 是风控拦截，不是凭据失效**（示例 wasm/zcode/src/errors.rs:37-47 `risk()` +
+  // **3012 是风控拦截，不是凭据失效**（risk() + 3012/3007/3017 同族），不重登、不换号。
   // :51-57 `stop()` 把它归入「停止尝试」档，且额外给了文案判据 `request has been blocked
   // due to unusual activity`）。改造前它和 401/1006 一起落进 `auth`：
   //   category=auth → 宿主 applyExtensionFailure → pool.coolAccount("relogin")
@@ -101,7 +101,7 @@ function mappedError(status, data, raw, secrets = null) {
     retryable: !quota && !auth && !captcha && (rate || status >= 500), status: captcha ? 502 : quota ? 402 : rate ? 429 : auth ? 401 : status >= 400 && status <= 599 ? status : 502,
   });
 }
-/** 风控的文案判据只认 403/405（与示例 `risk()` 的 None 分支同口径）：
+/** 风控的文案判据只认 403/405（risk() 在 None 分支同口径）：
  *  429/400 的正文里偶然出现 blocked 不该被升级成风控。 */
 function matches403ish(status) { return status === 403 || status === 405; }
 function glmModel(value) {

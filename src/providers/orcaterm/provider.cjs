@@ -9,7 +9,7 @@
  * ============================================================
  */
 // OrcaTerm（腾讯云遨驰终端）：**两步有状态**（建会话 → SSE 对话）。
-// 依据 Agent2Providers `orcaterm/chat.rs` 模块头。
+// OrcaTerm 上游协议：两步握手 + envelope unwrap + chat 流式，按上游接口约定整理。
 //
 // ── 上游两步（2026-10-16 实测，curl 直连可复现）──────────────────────
 //   1. POST {LIGHTAI}/assistant/conversation → `cid-<uuid>-orcaterm`

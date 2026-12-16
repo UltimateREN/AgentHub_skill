@@ -70,7 +70,7 @@ async function run() {
     fs.rmSync(temp, { recursive: true, force: true });
   }
   // ===== 千问办公双站（qwen_office / qwen_office_intl）=====
-  // 同一套协议栈、不同的客户端身份常量（Agent2Providers qoder/endpoints.rs）。
+  // 同一套协议栈、不同的客户端身份常量。
   let qwenArgs, qwenRequest;
   const qwenSigner = { async createSession(args) { qwenArgs = args; return {
     prepareInferRequest(url, body, model) {

@@ -18,7 +18,7 @@ assert.deepEqual(image.messages[1].content[0].image_url, { url: "data:image/png;
 assert.equal(createWorkBuddy().id, "workbuddy");
 assert.deepEqual(createWorkBuddy().channels, ["workbuddy", "workbuddy_ai"]);
 
-// ===== 错误分类：业务码语义（对齐示例项目 Agent2Providers workbuddy/errors.rs）=====
+// ===== 错误分类：业务码语义 =====
 function kindOf(status, payload) {
   return classifyWorkBuddy(status, { error: { code: payload.code, message: payload.message || "" } }).kind;
 }
@@ -42,6 +42,14 @@ assert.equal(kindOf(502, {}), "server");
 // 业务码埋在 /data 与 /error/data 深层时也要找得到
 assert.equal(classifyWorkBuddy(403, { error: { data: { code: 11140, msg: "request illegal" } } }).kind, "account_blocked");
 assert.equal(classifyWorkBuddy(400, { error: { data: { code: 11102, msg: "service info not found" } } }).kind, "model_blocked");
+// 字符串形态业务码必须与数字形态等价归一：上游把 11128 写成 "11-128" 时，
+// 旧实现 Number("11-128") = NaN 会被默认档吃掉、丢 content_blocked 语义（"不罚账号 + 退避"）。
+// 中划线归一后两种形态都按 11128 处理。
+assert.equal(kindOf(400, { code: "11-128" }), "content_blocked", "字符串形态 11-128 必须归 content_blocked");
+assert.equal(classifyWorkBuddy(400, { error: { data: { code: "11-128", msg: "敏感词拦截" } } }).kind, "content_blocked", "深层字符串 11-128 也要归一");
+assert.equal(classifyWorkBuddy(200, { code: "11-128", message: "敏感词拦截" }).kind, "content_blocked", "顶层字符串 11-128 同样归一");
+// 数字形态仍要命中（防归一把数字也误伤）：
+assert.equal(classifyWorkBuddy(400, { error: { data: { code: 11128 } } }).kind, "content_blocked", "数字 11128 仍归 content_blocked");
 
 // ===== 回归：数字业务码绝不能再退化成协议异常 =====
 // 旧实现的 `Number(data.error.code) || "UPSTREAM_FAILED"` 恒为 number，

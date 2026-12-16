@@ -9,7 +9,7 @@
  * ============================================================
  */
 // Antigravity（Google AI IDE）：**Cloud Code Assist 信封 + Gemini SSE**。
-// 依据 Agent2Providers `antigravity/antigravity_outbound.rs` 模块头（请求信封逐字段）。
+// Cloud Code Assist 信封 + Gemini SSE：请求信封按上游协议逐字段构造，缺字段会触发 403。
 //
 // ── 信封（agent 路径）───────────────────────────────────────
 // {

@@ -17,6 +17,8 @@ const { forwardError } = require("../../../sdk/runtime/provider.cjs");
 const { hasContent } = require("../../../sdk/provider-protocol.cjs");
 const { withContentRemediation } = require("../../execution/content-remediation.cjs");
 const { isContentBlock } = require("../../execution/degrade.cjs");
+// 解析与错误体读取统一走网络层共用实现；本渠道不再持有独立 sse 副本，避免帧语义与公共解析口径分叉。
+const { errorDetail, sse } = require("../../network/sse.cjs");
 
 const authCode = code => new Set(["020002", "100002"]).has(String(code || ""));
 // 账号被上游停用的业务码。停用与"登录态过期"是两件事，必须分开：
@@ -103,53 +105,6 @@ async function refreshModels(ctx, settings) {
   const models = parseModels(payload);
   if (!models.length) throw forwardError({ code: "EMPTY_CATALOG", message: "Loomy 上游模型目录为空或没有可用的对话模型", category: "protocol", scope: "service", replay: "safe", status: 502 });
   return models;
-}
-
-async function errorDetail(response) {
-  if (!response.body) return "";
-  const reader = response.body.getReader(), chunks = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 64 * 1024) throw new Error("Upstream error response exceeds limit");
-      chunks.push(Buffer.from(value));
-    }
-    return Buffer.concat(chunks).toString("utf8");
-  } finally { try { await reader.cancel(); } finally { reader.releaseLock(); } }
-}
-
-async function* sse(response, signal) {
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let buffer = "", data = [];
-  try {
-    while (true) {
-      signal.throwIfAborted();
-      const read = await reader.read();
-      buffer += read.done ? decoder.decode() : decoder.decode(read.value, { stream: true });
-      if (Buffer.byteLength(buffer, "utf8") > 1024 * 1024) throw new Error("SSE buffer exceeds limit");
-      let newline;
-      while ((newline = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, newline).replace(/\r$/, "");
-        buffer = buffer.slice(newline + 1);
-        if (!line) {
-          if (data.length) { yield data.join("\n"); data = []; }
-        } else if (line.startsWith("data:")) {
-          data.push(line.slice(5).replace(/^ /, ""));
-          if (Buffer.byteLength(data.join("\n"), "utf8") > 1024 * 1024) throw new Error("SSE event exceeds limit");
-        }
-      }
-      if (read.done) break;
-    }
-    if (buffer.startsWith("data:")) data.push(buffer.slice(5).replace(/^ /, ""));
-    if (data.length) yield data.join("\n");
-  } finally {
-    try { await reader.cancel(); } catch { /* Already closed/aborted. */ }
-    reader.releaseLock();
-  }
 }
 
 function createLoomy(settings = {}) {

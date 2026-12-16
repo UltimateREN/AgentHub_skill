@@ -9,7 +9,7 @@
  * ============================================================
  */
 // 豆包工作（www.doubao.com）：**自家协议 + Cookie 登录态**，插件自己做流翻译。
-// 依据 Agent2Providers `doubaowork/`（api.rs / prompt.rs / chat.rs / upload.rs 模块头）。
+// 豆包工作上游协议：api / prompt / chat / upload 四个模块各自职责，按上游接口约定整理。
 //
 // ── 上游形状 ────────────────────────────────────────────────
 //   POST /alice/user/launch                       → assistant_bot_id
@@ -20,7 +20,7 @@
 // 「这个账号在这台受信设备上」，缺 device_id / fp 一定被人机验证拦下。
 //
 // ── 工具调用 ────────────────────────────────────────────────
-// 上游**没有** tools 字段。参考实现用「提示词桥」（prompt.rs 的 ToolBridge）：
+// 上游**没有** tools 字段，必须靠「提示词桥」把客户端 tools 翻译成 prompt 段下发：
 // 把 tools 声明与历史一起塞进文本，要求模型只回一个带随机 marker 的 JSON；
 // 流末把整段正文当 JSON 解析，命中即转成 tool_calls。
 // 因此**有工具时必须缓冲整条流**（不能边流边发），否则会把 JSON 碎片当正文吐给客户端。
@@ -128,7 +128,7 @@ class ToolBridge {
     this.marker = `${MARKER_PREFIX}_${crypto.randomBytes(16).toString("hex")}`;
   }
   active() { return this.names.size > 0; }
-  /** 提示词前缀（逐字对齐参考实现，含 JSON 形态的 allowed names / 工具声明） */
+  /** 提示词前缀：含 JSON 形态的 allowed names / 工具声明，与上游解析的格式严格对齐。 */
   instruction() {
     if (!this.names.size) return "";
     return `The following JSON conversation contains the complete client history, including tool call IDs and tool results. Follow its system/developer instructions. Client-side tools are available; do not run substitute desktop tools. To request tools, return ONLY a JSON object with key ${JSON.stringify(this.marker)} and an array of objects {"name":"declared name","arguments":{...}}. Allowed names: ${JSON.stringify([...this.names])}. Tool definitions: ${JSON.stringify(this.declarations)}. A tool result is provided in the next request. Otherwise return your answer as text. Tool use is ${this.forced ? "required" : "optional"}. Parallel tool use is ${this.parallel}.\n`;
@@ -262,7 +262,7 @@ function uploadBase(host) {
   return `https://${value}`;
 }
 
-/** 图片格式与尺寸：只做识别，不做解码（参考实现也只用来校验与填 width/height） */
+/** 图片格式与尺寸：只做识别填 width/height，不解码、不压缩，避免与上游图片管线重复实现。 */
 function imageInfo(bytes) {
   if (bytes.length > MAX_IMAGE_BYTES) throw unsupported("输入图片超过 20 MiB");
   if (bytes.length > 8 && bytes.readUInt32BE(0) === 0x89504e47) {

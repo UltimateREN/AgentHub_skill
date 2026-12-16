@@ -212,9 +212,10 @@ function createMinimax(settings = {}, channel = "minimax") {
         const events = [];
         const bridge = anthropic.createSseBridge(event => events.push(event));
         let finishReason = "stop";
+        let badFrames = 0;
         for await (const raw of sse(response, ctx.signal)) {
           if (!raw || raw === "[DONE]") continue;
-          let data; try { data = JSON.parse(raw); } catch { continue; }
+          let data; try { data = JSON.parse(raw); } catch { badFrames += 1; continue; }
           bridge.onEvent(data.type || "", raw);
           for (const event of events.splice(0)) {
             if (event.type === "delta") { contentSeen ||= hasContent(event.delta); yield event; }
@@ -224,8 +225,12 @@ function createMinimax(settings = {}, channel = "minimax") {
             else if (event.type === "error") throw mappedError(event.status, { code: event.code, message: event.message }, event.message);
           }
         }
-        // 上游 200 但一个内容块都没有：多数是账号无可用模型/被限流后静默返回，报错比给空回答诚实
-        if (!contentSeen) throw mappedError(502, {}, "empty response");
+        // 上游 200 但一个内容块都没有：多数是账号无可用模型/被限流后静默返回，报错比给空回答诚实。
+        // 整条流有帧但全部无法解析 = 协议不符（上游改版或返回了非流式内容）；与上游真返回空内容分开报，
+        // 让运维从文案定位到「该改协议」还是「该换号/冷却」。raw 透传到 mappedError 的 message。
+        if (!contentSeen) throw badFrames
+          ? mappedError(502, {}, `MiniMax 流式响应 ${badFrames} 帧无法解析（协议不符）`)
+          : mappedError(502, {}, "empty response");
         yield { type: "finish", reason: finishReason };
         return;
       } finally { try { await response?.body?.cancel(); } catch {} }

@@ -94,7 +94,7 @@ async function main() {
   const unauthorizedCatalog = ctx({ upstream: response(401, "application/json", ["unauthorized"]) });
   await assert.rejects(provider.listModels({ grantId: "grant", force: true }, unauthorizedCatalog), error => error.code === "AUTH_REQUIRED");
   // ===== 国际版（modelscope_intl）=====
-  // 两站账号体系独立、推理基址不同（依据 Agent2Providers modelscope/region.rs）：
+  // 两站账号体系独立、推理基址不同：
   // 没传 settings.base 时必须落到 .ai 域，而不是 CN 的 .cn。
   const intl = createModelScope({}, "modelscope_intl");
   assert.equal(intl.id, "modelscope_intl");
