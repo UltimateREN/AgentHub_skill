@@ -18,8 +18,10 @@ function userLocationEnv(env = process.env, platform = process.platform, fallbac
   if (env.TMP) out.TMP = env.TMP;
   if (platform === "win32" && home) {
     out.USERPROFILE = env.USERPROFILE || home;
-    out.APPDATA = env.APPDATA || path.join(home, "AppData", "Roaming");
-    out.LOCALAPPDATA = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    // 按 win32 语义拼接：本函数在容器里也会被显式传入 platform="win32" 做环境白名单自检，
+    // 用 path.join 在非 Windows 宿主上会产出正斜杠，与真实 win32 目录定位变量不一致。
+    out.APPDATA = env.APPDATA || path.win32.join(home, "AppData", "Roaming");
+    out.LOCALAPPDATA = env.LOCALAPPDATA || path.win32.join(home, "AppData", "Local");
   } else {
     if (env.XDG_CONFIG_HOME) out.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
     if (env.XDG_DATA_HOME) out.XDG_DATA_HOME = env.XDG_DATA_HOME;
@@ -246,7 +248,18 @@ function isolatedProvider({ pkg, dataDir, privateStoreKey, log }) {
     return result?.supported ? result.result : { supported: false, message: result?.message || "operation not supported" };
   };
   // 幂等：重复 stop 或 worker 已崩溃后 stop 都不抛出。
-  provider.stop = async () => { if (!peer.closed) { try { await peer.call("shutdown", {}, { timeoutMs: 1000 }); } catch {} try { peer.close(); } catch {} } try { child.kill(); } catch {} };
+  // 必须等子进程 exit 再返回：Windows 上 kill 后进程句柄尚未释放，调用方紧接着 rmSync
+  // 隔离目录会吃 EBUSY。已退出则跳过等待，超时兜底避免异常进程卡住 stop。
+  provider.stop = async () => {
+    if (!peer.closed) { try { await peer.call("shutdown", {}, { timeoutMs: 1000 }); } catch {} try { peer.close(); } catch {} }
+    if (!exited && child.exitCode === null) {
+      try { child.kill(); } catch {}
+      await Promise.race([
+        new Promise(resolve => child.once("exit", resolve)),
+        new Promise(resolve => setTimeout(resolve, 2000)),
+      ]);
+    }
+  };
   ready.catch(error => { readyError = error; try { log?.("warn", "opencode-worker", String(error.message || error)); } catch {} try { child.kill(); } catch {} });
   return provider;
 }

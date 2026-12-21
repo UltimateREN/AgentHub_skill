@@ -237,6 +237,7 @@ function writeRealPlugin(dir, upstreamJson) {
       await store.setForChannel("alpha", { type: "api", key: "alpha-secret" });
       await store.setForChannel("beta", { type: "api", key: "beta-secret" });
       const runtime = new PluginRuntime({ pkgDir: dir, name: "opencode-multi-channel", options: {}, store, dataDir: tmp, log: () => {} });
+      await runtime.ensureConfigured(); // 与其它用例一致：runConfig 依赖 init/ensureConfigured 装载的 this.fns
       const models = await runtime.listModels("beta");
       assert.equal(models[0].id, "beta");
       assert.equal(models[0].providerApi, undefined, "模型只携带模型级显式 URL，不复制 provider 级 baseURL");
