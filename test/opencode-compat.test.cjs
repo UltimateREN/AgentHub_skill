@@ -72,7 +72,7 @@ async function collect(loader, model, input, signal) {
     let sent;
     const loader = { baseURL: "https://generativelanguage.googleapis.com/v1beta", npm: "@ai-sdk/google", fetch: async (_url, init) => { sent = JSON.parse(init.body); return sseResponse(
       'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{"q":"x"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}\n\ndata: [DONE]\n\n'); } };
-    const evs = await collect(loader, { id: "gemini-tool" }, { messages: [{ role: "user", content: "search" }], tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: { q: { type: "string" } } } }], tool_choice: "required" });
+    const evs = await collect(loader, { id: "gemini-tool" }, { messages: [{ role: "user", content: "search" }], tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: { q: { type: "string" } } } } }], tool_choice: "required" });
     assert.equal(sent.tools[0].functionDeclarations[0].parameters.type, "OBJECT");
     assert.equal(sent.toolConfig.functionCallingConfig.mode, "ANY");
     assert.ok(evs.some(e => e.type === "delta" && e.delta.tool_calls?.[0]?.function?.name === "lookup"));
