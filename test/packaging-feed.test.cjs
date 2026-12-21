@@ -155,15 +155,20 @@ function checkRuntimeDependencyPackaging() {
   try {
     fs.mkdirSync(path.join(root, "dist"), { recursive: true });
     fs.mkdirSync(path.join(root, "node_modules", "fixture", "dist"), { recursive: true });
+    fs.mkdirSync(path.join(root, "node_modules", "other"), { recursive: true });
     fs.writeFileSync(path.join(root, "package.json"), "{}\n");
     fs.writeFileSync(path.join(root, "dist", "release-only.js"), "\n");
     fs.writeFileSync(path.join(root, "node_modules", "fixture", "package.json"), '{"type":"module","exports":"./dist/index.js"}\n');
     fs.writeFileSync(path.join(root, "node_modules", "fixture", "dist", "index.js"), "export {};\n");
+    fs.writeFileSync(path.join(root, "node_modules", "other", "package.json"), "{}\n");
     const included = new Set(files(root, "", true).map(([relative]) => relative.replace(/\\/g, "/")));
     assert.ok(!included.has("package.json"), "插件仓库根 package.json 应由 manifest 管理并排除");
     assert.ok(!included.has("dist/release-only.js"), "插件仓库根 dist 应排除，避免递归打包旧产物");
     assert.ok(included.has("node_modules/fixture/package.json"), "依赖自身 package.json 必须保留以解析 exports/type");
     assert.ok(included.has("node_modules/fixture/dist/index.js"), "依赖自身 dist 入口必须保留");
+    const narrow = new Set(files(root, "", true, { onlyNodeModules: ["fixture"] }).map(([relative]) => relative.replace(/\\/g, "/")));
+    assert.ok(narrow.has("node_modules/fixture/dist/index.js"), "白名单依赖应完整进入清单");
+    assert.ok(!narrow.has("node_modules/other/package.json"), "白名单之外的依赖不得进入脚本宿主包");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
   console.log("PASS ④c 仅排除根构建文件，依赖包 package.json 与 dist 入口进入签名清单");
 }

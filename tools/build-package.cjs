@@ -37,30 +37,45 @@ function signingPayload(manifest) {
   const unsigned = { ...manifest }; delete unsigned.signature;
   return Buffer.from("AgentHub plugin package\0schema2\0sorted-json-v1\0" + canonical(unsigned));
 }
-function files(dir, prefix = "", includeRuntimeDependencies = false) {
+function files(dir, prefix = "", includeRuntimeDependencies = false, options = {}) {
   const result = [];
   const rootOnlyExcluded = new Set([
     "dist", "manifest.json", "manifest.template.json", "manifest-opencode.json",
     "test", "tools", "package-lock.json", "package.json",
   ]);
+  // 脚本宿主只需要 semver（市场控制面），不必把 sharp/koffi 的原生二进制一起塞进宿主包；
+  // 无白名单时维持原行为：转发插件完整携带全部运行时依赖。
+  const onlyNodeModules = !prefix && includeRuntimeDependencies && Array.isArray(options.onlyNodeModules)
+    ? new Set(options.onlyNodeModules) : null;
   for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
     // 仅排除插件仓库根目录的构建/测试文件；依赖包自己的 package.json、dist 与 tools 可能是运行必需内容，必须签名打包。
     if (item.name === ".git" || item.name === ".release" || (!prefix && rootOnlyExcluded.has(item.name))) continue;
     // 符号链接不进包：7za 会把链接目标打进去，但这里按文件系统枚举不到，清单和包就会对不上
     if (item.isSymbolicLink()) continue;
     if (item.name === "node_modules" && !includeRuntimeDependencies) continue;
+    if (!prefix && item.name === "node_modules" && onlyNodeModules) {
+      for (const pkg of onlyNodeModules) {
+        if (typeof pkg !== "string" || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(pkg)) throw new Error(`Invalid runtime dependency name: ${pkg}`);
+        const pkgRoot = path.join(dir, "node_modules", ...pkg.split("/"));
+        let stat;
+        try { stat = fs.lstatSync(pkgRoot); } catch { throw new Error(`Runtime dependency is not installed: ${pkg}`); }
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Runtime dependency is not a regular directory: ${pkg}`);
+        result.push(...files(pkgRoot, `node_modules/${pkg}`, true));
+      }
+      continue;
+    }
     const abs = path.join(dir, item.name), rel = prefix ? `${prefix}/${item.name}` : item.name;
     if (item.isDirectory()) result.push(...files(abs, rel, includeRuntimeDependencies));
     else if (item.isFile()) result.push([rel, abs]);
   }
   return result;
 }
-function copyTree(stage) {
+function copyTree(stage, options = {}) {
   try { fs.rmSync(stage, { recursive: true, force: true }); }
   catch { console.warn(`清理 ${stage} 失败，继续覆盖写入`); }
   fs.mkdirSync(stage, { recursive: true });
   // 运行时依赖也在同一份清单里枚举，避免「复制一份、打包另一份」对不上
-  for (const [rel, abs] of files(root, "", true)) {
+  for (const [rel, abs] of files(root, "", true, options)) {
     const dest = path.join(stage, ...rel.split("/"));
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(abs, dest);
@@ -126,13 +141,16 @@ function feedIndexOfMany(entries) {
   return { schema: 1, plugins: entries };
 }
 
-async function buildPackage({ templateFile, stageName, manifestOutput, out, privateKey, target, repo, releaseTag }) {
+async function buildPackage({ templateFile, stageName, manifestOutput, out, privateKey, target, repo, releaseTag, runtimeDependencies, onlyNodeModules }) {
   const stage = path.join(out, stageName);
-  copyTree(stage);
+  copyTree(stage, { onlyNodeModules });
   const template = JSON.parse(fs.readFileSync(path.join(root, templateFile), "utf8"));
   const runtimeEntry = path.join(stage, ...template.runtime.entry.split("/"));
   const stagedRequire = createRequire(runtimeEntry);
-  for (const dependency of Object.keys(require(path.join(root, "package.json")).dependencies || {})) stagedRequire(dependency);
+  const dependencies = Array.isArray(runtimeDependencies)
+    ? runtimeDependencies
+    : Object.keys(require(path.join(root, "package.json")).dependencies || {});
+  for (const dependency of dependencies) stagedRequire(dependency);
   template.runtime.platforms = template.runtime.platforms.filter(item => item.os === target.os && item.arch === target.arch
     && (item.libc === undefined || item.libc === target.libc));
   if (!template.runtime.platforms.length) throw new Error(`No manifest runtime target for ${target.os}/${target.arch}`);
@@ -166,7 +184,7 @@ async function main() {
   // 同一发布同时提供转发套件与 Magpie/OpenCode 脚本宿主，避免用户单独拼装宿主环境。
   const plugins = [];
   plugins.push(await buildPackage({ templateFile: "manifest.template.json", stageName: "stage-forwarding", manifestOutput: "manifest.json", out, privateKey, target, repo, releaseTag }));
-  plugins.push(await buildPackage({ templateFile: "manifest-opencode.json", stageName: "stage-opencode", manifestOutput: "manifest-opencode-host.json", out, privateKey, target, repo, releaseTag }));
+  plugins.push(await buildPackage({ templateFile: "manifest-opencode.json", stageName: "stage-opencode", manifestOutput: "manifest-opencode-host.json", out, privateKey, target, repo, releaseTag, runtimeDependencies: ["semver"], onlyNodeModules: ["semver"] }));
   const index = feedIndexOfMany(plugins);
   json(index, 0);
   for (const name of feedFileNamesOf(target)) {

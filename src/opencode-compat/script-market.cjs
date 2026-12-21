@@ -88,13 +88,27 @@ async function installFetch(url, { signal, timeoutMs = 30000, accept = "applicat
     throw new Error("Package download host is not allowed");
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("Package download timed out")), timeoutMs);
+  // timeoutMs 表示「连续多久没收到首包/新数据」；慢速网络下载大包不再被一个 30 秒总计时器拦腰截断。
+  // 另设 10 分钟总上限，防止极慢滴流无限挂住。
+  const totalTimer = setTimeout(() => controller.abort(new Error("Package download timed out")), 10 * 60 * 1000);
+  let idleTimer = null;
+  const touch = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => controller.abort(new Error("Package download timed out")), timeoutMs);
+  };
   const abort = () => controller.abort(signal.reason);
   signal?.addEventListener("abort", abort, { once: true });
   let settled = false;
-  const cleanup = () => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener("abort", abort); };
+  const cleanup = () => {
+    if (settled) return; settled = true;
+    clearTimeout(totalTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+    signal?.removeEventListener("abort", abort);
+  };
+  touch();
   try {
     const response = await safeHttpFetch(target, { signal: controller.signal, timeoutMs, accept }, ["registry.npmjs.org", "api.github.com", "codeload.github.com", "raw.githubusercontent.com", "agent2api.dev"]);
+    touch();
     if (!response.ok) {
       try { await response.body?.cancel(); } catch {}
       const error = new Error("Package source returned HTTP " + response.status);
@@ -112,6 +126,7 @@ async function installFetch(url, { signal, timeoutMs = 30000, accept = "applicat
       if (length > max) { onBytes(length); try { await response.body?.cancel(); } catch {} throw new Error("Package response exceeds size limit"); }
       if (!response.body?.getReader) {
         const bytes = Buffer.from(await response.arrayBuffer());
+        touch();
         onBytes(bytes.length);
         if (bytes.length > max) throw new Error("Package response exceeds size limit");
         return bytes;
@@ -119,6 +134,7 @@ async function installFetch(url, { signal, timeoutMs = 30000, accept = "applicat
       const reader = response.body.getReader(); const chunks = []; let total = 0;
       while (true) {
         const part = await reader.read(); if (part.done) break;
+        touch();
         total += part.value.byteLength;
         onBytes(total);
         if (total > max) { await reader.cancel(); throw new Error("Package response exceeds size limit"); }

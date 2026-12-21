@@ -1,3 +1,26 @@
+# v0.3.1 更新说明
+
+> 修复慢速网络下 Magpie 脚本包与脚本市场下载被 30 秒总计时拦腰截断的问题，并收窄脚本宿主签名包体积：只携带运行必需的 semver，不再夹带 sharp / koffi 原生二进制。需配合 AgentHub v2.11.1 使用。
+
+## 修复（Magpie 下载链路 · install.cjs）
+
+- **镜像优先回退**：dist 索引与归档下载改为先走镜像 API、再回退 raw.githubusercontent.com——脚本宿主在工作进程里直连 raw GitHub 时，部分网络会先卡到超时。
+- **回退条件放宽**：显式 `magpie:` 来源只要 npm 下载失败（不再仅限 HTTP 404，超时/被拦截同样回退）就尝试官方 dist；dist 仍保持 SHA-512 完整性校验与版本核对。
+
+## 修复（脚本市场下载超时 · script-market.cjs）
+
+- **空闲超时替代总计时**：`installFetch` 改为「连续 30 秒没收到首包/新数据才算超时」，每收到新数据重置计时；另设 10 分钟总时长上限防止极慢滴流永久挂住。慢速网络下的大包不再被一个 30 秒总计时器拦腰截断。
+
+## 变更（打包瘦身 · tools/build-package.cjs）
+
+- **脚本宿主白名单依赖**：脚本宿主包只携带 `semver`（市场控制面所需），不再把 sharp / koffi 的原生二进制一起塞进宿主包；转发插件维持全量运行时依赖。白名单依赖名经正则校验，未安装或非普通目录直接报错。
+- **manifest-opencode.json**：脚本宿主清单版本 0.1.0 → 0.1.1。
+
+## 验证口径
+
+- `test/packaging-feed.test.cjs` 新增白名单断言：白名单内依赖完整进入签名清单，白名单外依赖不得混入脚本宿主包。
+- 所有改动文件 `node --check`；`npm test` 与 `node test/packaging-feed.test.cjs` 由发布流水线执行。
+
 # v0.3.0 更新说明
 
 > 脚本宿主从「单进程动态 import」升级为「隔离 worker + 脚本市场」：第三方 OpenCode/Magpie 脚本包放进独立 Node 子进程，经有界 JSON-RPC 转发管理、模型与流事件；新增脚本市场控制面（多源目录、隔离安装、本地登记），全程不执行 npm 生命周期脚本、不继承令牌类环境变量。需配合 AgentHub v2.11.0 使用。

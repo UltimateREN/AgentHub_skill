@@ -102,7 +102,9 @@ async function fetchMagpieResource(primaryUrl, fallbackUrl, fetchImpl, options) 
 }
 async function fetchMagpieIndex(fetchImpl, options) {
   let lastError;
-  for (const url of [MAGPIE_DIST_INDEX, MAGPIE_DIST_API_INDEX]) {
+  // 先走镜像 API，再回退 raw.githubusercontent.com：脚本宿主在工作进程里直接访问外网时，
+  // raw GitHub 在部分网络会先卡到超时；镜像可用时不必先白等一轮。
+  for (const url of [MAGPIE_DIST_API_INDEX, MAGPIE_DIST_INDEX]) {
     try {
       const response = await fetchImpl(url, options);
       responseFailed(response, "Magpie dist");
@@ -131,17 +133,13 @@ async function downloadMagpieDist(name, version, fetchImpl, { signal } = {}) {
   if (typeof release.integrity !== "string" || !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(release.integrity)) throw new Error("Magpie dist archive has no valid SHA-512 integrity digest");
   const archiveUrl = "https://raw.githubusercontent.com/magpie-community/plugins/dist/" + release.file;
   const apiArchiveUrl = MAGPIE_DIST_API_FILE + encodeURIComponent(release.file);
-  const archiveResponse = await fetchMagpieResource(archiveUrl, apiArchiveUrl, fetchImpl, { signal, accept: "application/gzip" });
+  const archiveResponse = await fetchMagpieResource(apiArchiveUrl, archiveUrl, fetchImpl, { signal, accept: "application/gzip" });
   if (!archiveResponse || typeof archiveResponse.arrayBuffer !== "function") throw new Error("Magpie dist archive fetch failed");
   const buffer = Buffer.from(await archiveResponse.arrayBuffer());
   if (buffer.length > MAX_TGZ_BYTES) throw new Error("Magpie dist archive exceeds 32 MiB");
   const verified = verifyIntegrity(buffer, release.integrity);
   if (!verified.ok) throw new Error("Magpie dist SHA-512 check failed: " + (verified.message || "mismatch"));
   return { buffer, name, version: selectedVersion, integrity: release.integrity, source: "magpie-dist" };
-}
-
-function isNotFound(error) {
-  return Number(error?.statusCode) === 404 || /\bHTTP\s+404\b/.test(String(error?.message || ""));
 }
 
 // ---- 解包（Node 22+；tar.gz → destDir）----
@@ -207,9 +205,11 @@ async function installPackage({ source, selector, fetchImpl, destDir, expectedNa
     let r;
     try { r = await downloadNpm(parsed.name, parsed.version, fetchImpl, { signal }); }
     catch (error) {
-      if (!source.startsWith("magpie:") || !isNotFound(error)) throw error;
+      // 显式 magpie: 来源除了 npm 404，也可能因 npm 源在当前网络超时/被拦截而失败；
+      // 官方 dist 同样有完整性校验与版本核对，任何 npm 失败都应尝试回退。
+      if (!source.startsWith("magpie:")) throw error;
       try { r = await downloadMagpieDist(parsed.name, parsed.version, fetchImpl, { signal }); }
-      catch (fallbackError) { throw new Error("npm 未发布该 Magpie 版本，且官方 dist 回退失败：" + String(fallbackError?.message || fallbackError).slice(0, 300)); }
+      catch (fallbackError) { throw new Error("npm 与官方 dist 均不可用：" + String(fallbackError?.message || fallbackError).slice(0, 300)); }
     }
     tgzBuf = r.buffer; npmVersion = r.version;
   } else if (parsed.kind === "github") {
