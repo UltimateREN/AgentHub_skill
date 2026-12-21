@@ -36,15 +36,18 @@ const MANAGEMENT_HOOKS = Object.freeze({
 });
 
 class ProviderRuntime {
-  constructor({ peer, providers, maxConcurrent = LIMITS.concurrent, maxWindowBytes = LIMITS.windowBytes, maxEventBytes = LIMITS.eventBytes }) {
-    assert(peer && Array.isArray(providers) && providers.length > 0, "Provider runtime requires providers");
+  constructor({ peer, providers, capabilities = [], hostManage, maxConcurrent = LIMITS.concurrent, maxWindowBytes = LIMITS.windowBytes, maxEventBytes = LIMITS.eventBytes }) {
+    assert(peer && Array.isArray(providers) && Array.isArray(capabilities)
+      && new Set(capabilities).size === capabilities.length
+      && capabilities.every(value => ["ai.opencode-host@1"].includes(value))
+      && (providers.length > 0 || capabilities.includes("ai.opencode-host@1")), "Provider runtime requires providers or the script-host capability");
     this.peer = peer;
     this.providers = new Map();
     for (const provider of providers) {
       assert(identifier(provider.id) && !this.providers.has(provider.id) && Array.isArray(provider.channels) && provider.channels.length > 0 && provider.channels.every(identifier) && typeof provider.invoke === "function", "Invalid SDK provider");
       this.providers.set(provider.id, provider);
     }
-    Object.assign(this, { maxConcurrent, maxWindowBytes, maxEventBytes });
+    Object.assign(this, { maxConcurrent, maxWindowBytes, maxEventBytes, capabilities: Object.freeze(["ai.provider@1", ...capabilities]) });
     this.active = new Map();
     this.initialized = false;
     this.closing = false;
@@ -55,6 +58,13 @@ class ProviderRuntime {
     peer.handle("provider.prepareGrant", (params, ctx) => this.prepareGrant(params, ctx.signal));
     peer.handle("provider.commitGrant", params => this.commitGrant(params));
     peer.handle("provider.manage", (params, ctx) => this.manage(params, ctx));
+    if (capabilities.includes("ai.opencode-host@1") && typeof hostManage === "function") {
+      peer.handle("script.host.manage", (params, ctx) => {
+        assert(this.initialized && !this.closing && params?.generation === this.generation, "Script host generation unavailable");
+        assert(["catalog", "list", "install", "uninstall", "setEnabled", "auth"].includes(params?.method) && object(params.payload || {}), "Invalid script host management request");
+        return hostManage(params.method, params.payload || {}, ctx);
+      });
+    }
     peer.handleNotification("provider.credit", params => this.credit(params));
     peer.handle("status", () => ({ ready: this.initialized && !this.closing, active: this.active.size }));
     peer.handle("shutdown", async () => {
@@ -95,7 +105,7 @@ class ProviderRuntime {
     this.eventLimit = params.eventBytes;
     this.initialized = true;
     this.features = features;
-    return { protocol: PROTOCOL, features: this.features, capabilities: ["ai.provider@1"], providers: [...this.providers.values()].map(provider => ({ id: provider.id, channels: provider.channels,
+    return { protocol: PROTOCOL, features: this.features, capabilities: [...this.capabilities], providers: [...this.providers.values()].map(provider => ({ id: provider.id, channels: provider.channels,
       ...(provider.requiredFeatures ? { requiredFeatures: [...provider.requiredFeatures] } : {}) })) };
   }
 
@@ -415,9 +425,9 @@ class ProviderRuntime {
   }
 }
 
-function runStdio({ providers }) {
+function runStdio({ providers, capabilities = [], hostManage }) {
   const peer = new RpcPeer({ input: process.stdin, output: process.stdout, prefix: "p:", remotePrefix: "h:", maxFrameBytes: LIMITS.frameBytes });
-  const runtime = new ProviderRuntime({ peer, providers });
+  const runtime = new ProviderRuntime({ peer, providers, capabilities, hostManage });
   peer.once("closed", () => { process.stdin.pause(); });
   return runtime;
 }

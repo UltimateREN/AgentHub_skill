@@ -31,7 +31,7 @@ const mockFetch = (url) => {
     assert.strictEqual(e.name, "opencode-test");
     assert.strictEqual(e.publisher, "official");
     assert.strictEqual(e.providers.length, 2);
-    assert.strictEqual(e.providerVerified, true);
+    assert.strictEqual(e.publisher, "official", "publisher 只是目录标注，不代表脚本包已做签名验证");
     assert.ok(e.installable);
   });
 
@@ -45,10 +45,15 @@ const mockFetch = (url) => {
   });
 
   await check("B3 parseCommunityCatalog 解析 CDN schema", () => {
-    const json = { entries: [{ name: "opencode-x", label: "X", version: "0.1.0", providers: ["x"], publisher: "third-party" }] };
+    const json = { entries: [
+      { name: "opencode-x", label: "X", version: "0.1.0", providers: ["x"], publisher: "third-party" },
+      { name: "magpie-community-plugins", version: "", source: "github:Geek0x0/magpie-devin-plugin", installable: false, unavailableReason: "插件尚未声明有效版本，暂时无法安装" },
+    ] };
     const out = registry.parseCommunityCatalog(json);
-    assert.strictEqual(out.length, 1);
+    assert.strictEqual(out.length, 2);
     assert.strictEqual(out[0].name, "opencode-x");
+    assert.strictEqual(out[1].installable, false, "feed 的不可安装状态必须保留");
+    assert.strictEqual(out[1].unavailableReason, "插件尚未声明有效版本，暂时无法安装");
   });
 
   // ==== C: 安装（mock fetch，无真解包） ====
@@ -69,6 +74,21 @@ const mockFetch = (url) => {
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 
+  await check("C1b 入口扫描遵循 exports 优先级并拒绝 Windows 目录越界", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-entry-order-"));
+    const pkg = path.join(tmp, "pkg"); fs.mkdirSync(pkg);
+    fs.writeFileSync(path.join(pkg, "wrapper.mjs"), "export default {};");
+    fs.writeFileSync(path.join(pkg, "legacy.mjs"), "export default () => ({});");
+    fs.writeFileSync(path.join(tmp, "outside.mjs"), "export default () => ({});");
+    try {
+      const { manifestEntries } = require("../src/opencode-compat/entries.cjs");
+      const entries = await manifestEntries(pkg, { exports: { ".": { node: { import: ["../outside.mjs", "./wrapper.mjs"] } } }, main: "./legacy.mjs" });
+      assert.equal(path.basename(entries[0]), "wrapper.mjs");
+      const escaped = await assert.rejects(manifestEntries(pkg, { exports: { ".": "../outside.mjs" } }), /No OpenCode provider entry/);
+      assert.equal(escaped, undefined);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
   await check("C2 installPackage 拒收超出限制（伪测：不真跑大 tar）", async () => {
     // 仅测边界：超大 tar 应报错。用假 buffer 测常量，不跑真 tar（会因假 gzip 报"gunzip fail"）。
     const fakeHuge = Buffer.alloc(install.MAX_TGZ_BYTES + 1);
@@ -76,12 +96,19 @@ const mockFetch = (url) => {
     // 真测 downloadNpm 拒收超大 tarball 需要网络，此处只测 MAX_TGZ_BYTES 常量存在性。
   });
 
+  await check("C3 npm 安装器拒绝缺少完整性摘要的元数据", async () => {
+    const fetchImpl = async () => ({ json: async () => ({ name: "opencode-test", version: "1.0.0", dist: { tarball: "https://registry.npmjs.org/opencode-test/-/opencode-test.tgz" } }) });
+    await assert.rejects(install.downloadNpm("opencode-test", "latest", fetchImpl), /integrity digest/i);
+  });
+
   // ==== D: 已装登记 ====
   await check("D1 InstalledStore add + list + get + remove", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-store-"));
     try {
       const s = new store.InstalledStore({ dataDir: tmp, maxPackages: 10 });
-      const pkg = s.add({ name: "opencode-test", version: "1.0.0", destDir: tmp, sha256: "aaaa", providers: ["test"], enabled: true });
+      const dir = path.join(tmp, "script-packages", "opencode-test"); fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "opencode-test", version: "1.0.0" }));
+      const pkg = s.add({ name: "opencode-test", version: "1.0.0", destDir: dir, sha256: "a".repeat(64), providers: ["test"], enabled: true });
       assert.ok(pkg.id && pkg.id.startsWith("script-"));
       assert.strictEqual(s.list().length, 1);
       assert.ok(s.get(pkg.id));
@@ -97,7 +124,9 @@ const mockFetch = (url) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-alias-"));
     try {
       const s = new store.InstalledStore({ dataDir: tmp });
-      const pkg = s.add({ name: "opencode-x", version: "1.0.0", destDir: tmp, sha256: "bbb", providers: ["x"], enabled: true });
+      const dir = path.join(tmp, "script-packages", "opencode-x"); fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "opencode-x", version: "1.0.0" }));
+      const pkg = s.add({ name: "opencode-x", version: "1.0.0", destDir: dir, sha256: "b".repeat(64), providers: ["x"], enabled: true });
       s.bindAlias(pkg.id, "x", "x-plugin");
       assert.strictEqual(s.identities[pkg.id].x, "x-plugin");
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

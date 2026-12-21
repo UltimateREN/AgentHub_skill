@@ -23,7 +23,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { feedFileNamesOf, platformTagOf, feedIndexOf } = require("../tools/build-package.cjs");
+const { feedFileNamesOf, platformTagOf, feedIndexOf, feedIndexOfMany, files } = require("../tools/build-package.cjs");
 
 const SHA = "a".repeat(64);
 const MANIFEST = {
@@ -137,6 +137,37 @@ function checkVersionGates() {
   console.log("PASS ④ minimumVersion/minHostVersion 缺省为空，仅由 CI 变量显式注入");
 }
 
+// ===== ④b 同一发布索引同时包含转发插件与 Magpie/OpenCode 宿主 =====
+function checkCombinedPluginFeed() {
+  const forwarding = feedIndexOf(MANIFEST, "forwarding.zip", { repo: "r", releaseTag: "v1", sha256: SHA }).plugins[0];
+  const hostManifest = { ...MANIFEST, id: "com.agenthub.opencode-host", name: "OpenCode/Magpie Script Plugin Host", version: "0.1.0" };
+  const host = feedIndexOf(hostManifest, "opencode-host.zip", { repo: "r", releaseTag: "v1", sha256: SHA }).plugins[0];
+  const combined = feedIndexOfMany([forwarding, host]);
+  assert.deepEqual(combined.plugins.map(item => item.id), [MANIFEST.id, hostManifest.id]);
+  assert.ok(combined.plugins.every(item => item.url.includes("/releases/download/v1/")));
+  assert.throws(() => feedIndexOfMany([forwarding, forwarding]), /Duplicate/);
+  console.log("PASS ④b 单平台索引可同时收录转发插件与签名脚本宿主，并拒绝重复 ID");
+}
+
+// ===== ④c 只裁剪仓库根目录文件，保留运行依赖自身的清单与 dist 入口 =====
+function checkRuntimeDependencyPackaging() {
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "agenthub-package-files-"));
+  try {
+    fs.mkdirSync(path.join(root, "dist"), { recursive: true });
+    fs.mkdirSync(path.join(root, "node_modules", "fixture", "dist"), { recursive: true });
+    fs.writeFileSync(path.join(root, "package.json"), "{}\n");
+    fs.writeFileSync(path.join(root, "dist", "release-only.js"), "\n");
+    fs.writeFileSync(path.join(root, "node_modules", "fixture", "package.json"), '{"type":"module","exports":"./dist/index.js"}\n');
+    fs.writeFileSync(path.join(root, "node_modules", "fixture", "dist", "index.js"), "export {};\n");
+    const included = new Set(files(root, "", true).map(([relative]) => relative.replace(/\\/g, "/")));
+    assert.ok(!included.has("package.json"), "插件仓库根 package.json 应由 manifest 管理并排除");
+    assert.ok(!included.has("dist/release-only.js"), "插件仓库根 dist 应排除，避免递归打包旧产物");
+    assert.ok(included.has("node_modules/fixture/package.json"), "依赖自身 package.json 必须保留以解析 exports/type");
+    assert.ok(included.has("node_modules/fixture/dist/index.js"), "依赖自身 dist 入口必须保留");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  console.log("PASS ④c 仅排除根构建文件，依赖包 package.json 与 dist 入口进入签名清单");
+}
+
 // ===== ⑤ 平台裁剪：从 build-package.cjs 里取**原样那段表达式**来跑 =====
 // 本机没有 linux（也无 Docker），但这段逻辑是本次唯一「按构建机分支」的地方，
 // 不能只靠"逻辑没改"一句话。做法：把源码里的那段 filter 抠出来当函数跑，
@@ -179,6 +210,8 @@ function main() {
   checkFileNames();
   checkAgainstHostParser();
   checkVersionGates();
+  checkCombinedPluginFeed();
+  checkRuntimeDependencyPackaging();
   checkPlatformTrim();
   console.log("PASS packaging feed: 分平台 feed 布局与宿主 plugin-feed 语义一致（V2 结案已钉成回归）");
 }

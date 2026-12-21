@@ -39,10 +39,13 @@ function signingPayload(manifest) {
 }
 function files(dir, prefix = "", includeRuntimeDependencies = false) {
   const result = [];
+  const rootOnlyExcluded = new Set([
+    "dist", "manifest.json", "manifest.template.json", "manifest-opencode.json",
+    "test", "tools", "package-lock.json", "package.json",
+  ]);
   for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (item.name === "dist" || item.name === ".git" || item.name === ".release" || item.name === "manifest.json"
-      || item.name === "manifest.template.json" || item.name === "test" || item.name === "tools"
-      || item.name === "package-lock.json" || item.name === "package.json") continue;
+    // 仅排除插件仓库根目录的构建/测试文件；依赖包自己的 package.json、dist 与 tools 可能是运行必需内容，必须签名打包。
+    if (item.name === ".git" || item.name === ".release" || (!prefix && rootOnlyExcluded.has(item.name))) continue;
     // 符号链接不进包：7za 会把链接目标打进去，但这里按文件系统枚举不到，清单和包就会对不上
     if (item.isSymbolicLink()) continue;
     if (item.name === "node_modules" && !includeRuntimeDependencies) continue;
@@ -113,17 +116,23 @@ function feedIndexOf(manifest, assetName, { repo, releaseTag, sha256 }) {
   };
 }
 
-async function main() {
-  const privateKey = loadPrivateKey();   // 缺 key / 非 Ed25519 时在做任何工作之前失败
-  const stage = path.join(out, "stage");
+function feedIndexOfMany(entries) {
+  if (!Array.isArray(entries) || entries.length < 1 || entries.length > 32) throw new Error("Invalid plugin feed entries");
+  const ids = new Set();
+  for (const entry of entries) {
+    if (!entry || typeof entry.id !== "string" || !entry.id || ids.has(entry.id)) throw new Error("Duplicate or invalid plugin feed id");
+    ids.add(entry.id);
+  }
+  return { schema: 1, plugins: entries };
+}
+
+async function buildPackage({ templateFile, stageName, manifestOutput, out, privateKey, target, repo, releaseTag }) {
+  const stage = path.join(out, stageName);
   copyTree(stage);
-  const template = JSON.parse(fs.readFileSync(path.join(root, "manifest.template.json"), "utf8"));
-  // 原生依赖是签名运行时闭包的一部分，插件装好后不能依赖 AgentHub 的 node_modules。
-  // copyTree 已把 node_modules 一起复制（跳过符号链接），这里只做一次加载自检。
-  const stagedRequire = createRequire(path.join(stage, "src", "main.cjs"));
+  const template = JSON.parse(fs.readFileSync(path.join(root, templateFile), "utf8"));
+  const runtimeEntry = path.join(stage, ...template.runtime.entry.split("/"));
+  const stagedRequire = createRequire(runtimeEntry);
   for (const dependency of Object.keys(require(path.join(root, "package.json")).dependencies || {})) stagedRequire(dependency);
-  const target = { os: process.platform, arch: process.arch };
-  if (target.os === "linux") target.libc = process.report.getReport().header.glibcVersionRuntime ? "glibc" : "musl";
   template.runtime.platforms = template.runtime.platforms.filter(item => item.os === target.os && item.arch === target.arch
     && (item.libc === undefined || item.libc === target.libc));
   if (!template.runtime.platforms.length) throw new Error(`No manifest runtime target for ${target.os}/${target.arch}`);
@@ -139,23 +148,33 @@ async function main() {
   await run(seven, ["a", "-tzip", "-mx=9", archive, "."], { cwd: stage });
   try { fs.rmSync(stage, { recursive: true, force: true }); }
   catch { console.warn(`临时目录 ${stage} 未清理，下次构建前可手动删除`); }
-  fs.writeFileSync(path.join(out, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
-
-  // 官方更新清单：主程序按它判断版本、平台和下载地址（写出哪几份见 feedFileNamesOf 的说明）。
-  const repo = process.env.AGENTHUB_RELEASE_REPO || "UltimateREN/AgentHub_skill";
-  const releaseTag = process.env.AGENTHUB_RELEASE_TAG || `v${manifest.version}`;
-  const index = feedIndexOf(manifest, path.basename(archive), {
+  fs.writeFileSync(path.join(out, manifestOutput), JSON.stringify(manifest, null, 2) + "\n");
+  const indexEntry = feedIndexOf(manifest, path.basename(archive), {
     repo, releaseTag,
     sha256: crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex"),
-  });
+  }).plugins[0];
+  console.log(`Wrote ${archive}`);
+  return indexEntry;
+}
+
+async function main() {
+  const privateKey = loadPrivateKey();   // 缺 key / 非 Ed25519 时在做任何工作之前失败
+  const target = { os: process.platform, arch: process.arch };
+  if (target.os === "linux") target.libc = process.report.getReport().header.glibcVersionRuntime ? "glibc" : "musl";
+  const repo = process.env.AGENTHUB_RELEASE_REPO || "UltimateREN/AgentHub_skill";
+  const releaseTag = process.env.AGENTHUB_RELEASE_TAG || `v${require(path.join(root, "package.json")).version}`;
+  // 同一发布同时提供转发套件与 Magpie/OpenCode 脚本宿主，避免用户单独拼装宿主环境。
+  const plugins = [];
+  plugins.push(await buildPackage({ templateFile: "manifest.template.json", stageName: "stage-forwarding", manifestOutput: "manifest.json", out, privateKey, target, repo, releaseTag }));
+  plugins.push(await buildPackage({ templateFile: "manifest-opencode.json", stageName: "stage-opencode", manifestOutput: "manifest-opencode-host.json", out, privateKey, target, repo, releaseTag }));
+  const index = feedIndexOfMany(plugins);
   json(index, 0);
   for (const name of feedFileNamesOf(target)) {
     fs.writeFileSync(path.join(out, name), JSON.stringify(index, null, 2) + "\n");
     console.log(`Wrote ${path.join(out, name)}`);
   }
-  console.log(`Wrote ${archive}`);
 }
 
 if (require.main === module) main().catch(error => { console.error(error.stack || error); process.exitCode = 1; });
 
-module.exports = { platformTagOf, feedFileNamesOf, feedIndexOf, signingPayload, canonical };
+module.exports = { platformTagOf, feedFileNamesOf, feedIndexOf, feedIndexOfMany, signingPayload, canonical, files };

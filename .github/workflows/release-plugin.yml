@@ -1,5 +1,6 @@
 name: Release plugin
 
+# 2026-12-18：每个平台同时签名发布转发插件与 Magpie/OpenCode 脚本宿主。
 # 2026-11-12 板块 4E：从「只在 Windows 上出一个包」改为按平台矩阵出包。
 # 为什么必须多平台：tools/build-package.cjs 把 node_modules 里的**原生依赖**
 # （sharp / koffi 的 .node）一并打进签名包，并按构建机平台裁剪 manifest.runtime.platforms，
@@ -92,10 +93,11 @@ jobs:
         shell: bash
         run: rm -rf .release
 
-      - name: Check package manifest platform tag
+      - name: Check package manifests and platform tags
         shell: bash
         run: |
           node -e "const m=require('./dist/manifest.json');const p=m.runtime.platforms;console.log('runtime.platforms=',JSON.stringify(p));if(!p.length)throw new Error('平台声明被裁剪为空');if(p.length!==1)throw new Error('单平台构建却有多条平台声明：'+JSON.stringify(p));"
+          node -e "const m=require('./dist/manifest-opencode-host.json');if(m.id!=='com.agenthub.opencode-host')throw new Error('脚本宿主 manifest id 错误');const p=m.runtime.platforms;if(p.length!==1)throw new Error('脚本宿主平台声明错误：'+JSON.stringify(p));"
           ls -l dist
 
       - uses: actions/upload-artifact@v4
@@ -127,7 +129,7 @@ jobs:
         run: |
           echo "发布资产清单："; ls -l dist
           # 桌面自动更新走不带后缀的 plugin-index.json；容器按平台指到带后缀的那份。
-          NOTES="签名插件包与各平台更新清单。
+          NOTES="签名转发插件、Magpie/OpenCode 脚本宿主与各平台更新清单。
           
           - 桌面版（默认 feed）：plugin-index.json —— 与以往同一个地址，行为不变
           - Docker/容器：plugin-index-linux-x64-glibc.json（在插件页或 PUT /api/plugins/feed 里指过去）

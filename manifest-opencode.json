@@ -9,7 +9,7 @@
   "runtime": {
     "kind": "node",
     "entry": "src/main-opencode.cjs",
-    "node": ">=22 <24",
+    "node": ">=22.6 <24",
     "platforms": [
       { "os": "win32", "arch": "x64" },
       { "os": "win32", "arch": "arm64" },
@@ -21,7 +21,7 @@
   },
   "capabilities": ["ai.opencode-host@1"],
   "permissions": {
-    "required": ["storage.private"],
+    "required": ["script.spawn", "storage.private"],
     "optional": ["request.headers.read"]
   },
   "contributes": { "providers": [] },
