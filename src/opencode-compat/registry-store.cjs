@@ -4,6 +4,28 @@
 // AgentHub 侧简化为内存对象（无数据库），写入采用临时文件原子替换并带失败回滚。
 const fs = require("node:fs");
 const path = require("node:path");
+
+const MAX_OPTIONS_BYTES = 64 * 1024;
+
+function safeOptions(value, fallback = {}) {
+  if (value === undefined) return fallback;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return fallback;
+  try {
+    const text = JSON.stringify(value);
+    if (Buffer.byteLength(text, "utf8") > MAX_OPTIONS_BYTES) return fallback;
+    return JSON.parse(text);
+  } catch { return fallback; }
+}
+
+function safeChannelState(providers, value) {
+  const result = {};
+  for (const provider of providers || []) result[provider] = !(value && value[provider] === false);
+  return result;
+}
+
+function safeTimestamp(value) {
+  return Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0;
+}
 const crypto = require("node:crypto");
 const { validPackageName, validVersion } = require("./entries.cjs");
 
@@ -77,13 +99,20 @@ class InstalledStore {
         if (!safe) continue;
         if (!Array.isArray(pkg.providers) || !pkg.providers.length || pkg.providers.length > 64 || pkg.providers.some(value => typeof value !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(value))) continue;
         if (pkg.sha256 && !/^[a-f0-9]{64}$/.test(pkg.sha256)) continue;
+        const cleanProviders = [...new Set(pkg.providers)];
+        const cleanCommit = typeof pkg.commitSha === "string" && /^[a-f0-9]{7,40}$/i.test(pkg.commitSha) ? pkg.commitSha : "";
+        const cleanSelector = typeof pkg.selector === "string" && pkg.selector.length <= 160 && !/[\x00-\x1f\x7f]/.test(pkg.selector) ? pkg.selector : "";
         const clean = {
           ...pkg,
           destDir: dir,
-          providers: [...new Set(pkg.providers)],
-          options: pkg.options && typeof pkg.options === "object" && !Array.isArray(pkg.options) ? pkg.options : {},
+          providers: cleanProviders,
+          selector: cleanSelector,
+          commitSha: cleanCommit,
+          options: safeOptions(pkg.options, {}),
+          channelEnabled: safeChannelState(cleanProviders, pkg.channelEnabled),
           enabled: pkg.enabled !== false,
-          installedAt: Number.isFinite(pkg.installedAt) && pkg.installedAt > 0 ? Math.trunc(pkg.installedAt) : 0,
+          installedAt: safeTimestamp(pkg.installedAt),
+          updatedAt: safeTimestamp(pkg.updatedAt),
         };
         seen.add(pkg.id); kept.push(clean);
       }
@@ -122,7 +151,7 @@ class InstalledStore {
     try { fs.chmodSync(file, 0o600); } catch {}
   }
 
-  add({ name, version, destDir, sha256, commitSha, providers, icon, source, options, enabled }) {
+  add({ name, version, destDir, sha256, commitSha, providers, icon, source, selector, options, enabled, channelEnabled }) {
     if (this.loadError) throw new Error("脚本包登记文件无法读取，已拒绝修改：" + this.loadError.message);
     if (!IDENT.test(name) || !validPackageName(name) || !validVersion(String(version || ""))) throw new Error("Invalid package identity");
     if (typeof destDir !== "string" || !path.isAbsolute(destDir) || destDir.includes("\0")) throw new Error("Package directory is outside the managed script package root");
@@ -136,10 +165,29 @@ class InstalledStore {
     if (!Array.isArray(providers) || !providers.length || providers.length > 64 || providers.some(value => typeof value !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(value))) throw new Error("Invalid package provider list");
     if (sha256 && !/^[a-f0-9]{64}$/.test(sha256)) throw new Error("Invalid package digest");
     const id = pkgId(name);
-    const normalizedProviders = [...new Set(providers)];
-    const pkg = { id, name, version, destDir: dir, sha256, commitSha, providers: normalizedProviders, icon, source: typeof source === "string" && source ? source.slice(0, 300) : "local", options: options && typeof options === "object" && !Array.isArray(options) ? options : {}, enabled: enabled !== false, error: null, installedAt: Date.now() };
     const existing = this.registry.findIndex(p => p.id === id);
     const previous = existing >= 0 ? this.registry[existing] : null;
+    const normalizedProviders = [...new Set(providers)];
+    const cleanCommit = typeof commitSha === "string" && /^[a-f0-9]{7,40}$/i.test(commitSha) ? commitSha : (previous?.commitSha || "");
+    const cleanSelector = typeof selector === "string" && selector.length <= 160 && !/[\x00-\x1f\x7f]/.test(selector)
+      ? selector
+      : (selector === "" ? "" : (previous?.selector || ""));
+    const cleanOptions = options === undefined ? safeOptions(previous?.options, {}) : safeOptions(options, {});
+    const nextChannelState = safeChannelState(normalizedProviders, channelEnabled !== undefined ? channelEnabled : previous?.channelEnabled);
+    const now = Date.now();
+    const pkg = {
+      id, name, version, destDir: dir, sha256, commitSha: cleanCommit,
+      providers: normalizedProviders,
+      channelEnabled: nextChannelState,
+      selector: cleanSelector,
+      icon: icon || previous?.icon || "",
+      source: typeof source === "string" && source ? source.slice(0, 500) : (previous?.source || "local"),
+      options: cleanOptions,
+      enabled: enabled !== undefined ? enabled !== false : (previous ? previous.enabled !== false : true),
+      error: null,
+      installedAt: previous?.installedAt > 0 ? previous.installedAt : now,
+      updatedAt: now,
+    };
     if (existing >= 0) this.registry[existing] = pkg; else {
       if (this.registry.length >= this.maxPackages) throw new Error("Max packages (" + this.maxPackages + ") reached");
       this.registry.push(pkg);
@@ -175,8 +223,21 @@ class InstalledStore {
     if (this.loadError) throw new Error("脚本包登记文件无法读取，已拒绝修改：" + this.loadError.message);
     const p = this.registry.find(x => x.id === id); if (!p) return false;
     const previous = JSON.parse(JSON.stringify(p));
-    Object.assign(p, fields);
-    if (fields && typeof fields === "object" && Array.isArray(fields.providers)) p.providers = [...new Set(fields.providers)];
+    const nextFields = fields && typeof fields === "object" ? { ...fields } : {};
+    if (nextFields.options !== undefined) {
+      if (!nextFields.options || typeof nextFields.options !== "object" || Array.isArray(nextFields.options)) throw new Error("Plugin options must be a JSON object");
+      const text = JSON.stringify(nextFields.options);
+      if (Buffer.byteLength(text, "utf8") > MAX_OPTIONS_BYTES) throw new Error("Plugin options exceed 64 KiB");
+      nextFields.options = JSON.parse(text);
+    }
+    if (nextFields.selector !== undefined) {
+      nextFields.selector = typeof nextFields.selector === "string" && nextFields.selector.length <= 160 && !/[\x00-\x1f\x7f]/.test(nextFields.selector) ? nextFields.selector : "";
+    }
+    Object.assign(p, nextFields);
+    if (Array.isArray(nextFields.providers)) p.providers = [...new Set(nextFields.providers)];
+    if (nextFields.channelEnabled !== undefined || Array.isArray(nextFields.providers)) {
+      p.channelEnabled = safeChannelState(p.providers, nextFields.channelEnabled !== undefined ? nextFields.channelEnabled : p.channelEnabled);
+    }
     try { this._save(); return true; }
     catch (error) {
       for (const key of Object.keys(p)) delete p[key];

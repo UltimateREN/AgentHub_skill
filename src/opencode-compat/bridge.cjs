@@ -496,7 +496,14 @@ function mapChunk(upApi, data, state, emit) {
   }
   const choices = json.choices; if (!Array.isArray(choices) || choices.length === 0) return;
   const choice = choices[0];
-  if (choice.finish_reason) state.finishReason = choice.finish_reason === "function_call" ? "tool_calls" : choice.finish_reason;
+  if (choice.finish_reason) {
+    // 部分上游把失败包装成 HTTP 200 + finish_reason=error 的正常结束帧；
+    // 必须转成错误事件，否则调用方会把半截内容当成功响应。
+    if (String(choice.finish_reason).toLowerCase() === "error") {
+      throw forwardError({ code: "UPSTREAM_FAILED", message: "上游以错误结束本次响应", category: "upstream", scope: "invocation", replay: "unknown" });
+    }
+    state.finishReason = choice.finish_reason === "function_call" ? "tool_calls" : choice.finish_reason;
+  }
   const d = choice.delta || choice.message || {}; const out = { type: "delta", delta: {} };
   if (typeof d.content === "string" && d.content) { out.delta.content = d.content; state.text += d.content; }
   const reasoning = typeof d.reasoning_content === "string" && d.reasoning_content ? d.reasoning_content
@@ -637,6 +644,9 @@ function consumeJsonResponse(root, upApi, state, emit, headers) {
     state.usedUsage = true;
     const prompt = Number(root.usage.prompt_tokens) || 0, completion = Number(root.usage.completion_tokens) || 0;
     emit({ type: "usage", usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: Number(root.usage.total_tokens) || prompt + completion }, mode: "snapshot" });
+  }
+  if (String(choice?.finish_reason || "").toLowerCase() === "error") {
+    throw forwardError({ code: "UPSTREAM_FAILED", message: "上游以错误结束本次响应", category: "upstream", scope: "invocation", replay: "unknown" });
   }
   state.finishReason = choice?.finish_reason === "function_call" ? "tool_calls" : String(choice?.finish_reason || (state.hasToolCalls ? "tool_calls" : "stop"));
 }

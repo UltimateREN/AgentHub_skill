@@ -159,8 +159,25 @@ async function installFetch(url, { signal, timeoutMs = 30000, accept = "applicat
   } catch (error) { cleanup(); throw error; }
 }
 
+const MAX_OPTIONS_BYTES = 64 * 1024;
+
 function safeInstalled(pkg) {
-  return { id: pkg.id, name: pkg.name, version: pkg.version, providers: [...(pkg.providers || [])], source: pkg.source || "", enabled: pkg.enabled !== false, installedAt: Number(pkg.installedAt) || 0, error: pkg.error || "" };
+  const providers = [...(pkg.providers || [])];
+  const channelEnabled = {};
+  for (const provider of providers) channelEnabled[provider] = !(pkg.channelEnabled && pkg.channelEnabled[provider] === false);
+  const enabledChannels = providers.filter(provider => channelEnabled[provider] !== false);
+  return {
+    id: pkg.id, name: pkg.name, version: pkg.version,
+    providers, channelEnabled, enabledChannels,
+    selector: pkg.selector || "",
+    commitSha: pkg.commitSha || "",
+    options: plainObject(pkg.options),
+    source: pkg.source || "", icon: pkg.icon || "",
+    enabled: pkg.enabled !== false,
+    installedAt: Number(pkg.installedAt) || 0,
+    updatedAt: Number(pkg.updatedAt) || 0,
+    error: pkg.error || "",
+  };
 }
 
 function sourceIdentity(source) {
@@ -170,6 +187,45 @@ function sourceIdentity(source) {
   return "";
 }
 
+function sourceKey(source) {
+  const text = String(source || "").trim();
+  if (!text) return "";
+  if (text.startsWith("local:")) {
+    const raw = text.slice(6).trim();
+    if (!raw) return "local:";
+    const resolved = path.resolve(raw).replace(/\\/g, "/");
+    return "local:" + (process.platform === "win32" ? resolved.toLowerCase() : resolved);
+  }
+  const identity = sourceIdentity(text);
+  return identity || "raw:" + text.toLowerCase();
+}
+
+function normalizeOptions(options) {
+  if (options === undefined) return undefined;
+  if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("插件参数（options）必须是 JSON 对象");
+  let text;
+  try { text = JSON.stringify(options); } catch { throw new Error("插件参数（options）无法序列化为 JSON"); }
+  if (Buffer.byteLength(text, "utf8") > MAX_OPTIONS_BYTES) throw new Error("插件参数（options）超过 64 KiB 上限");
+  return JSON.parse(text);
+}
+
+function normalizeProviders(providers) {
+  if (providers === undefined) return [];
+  if (!Array.isArray(providers)) throw new Error("渠道 / Provider ID 必须是数组");
+  if (providers.some(item => typeof item !== "string")) throw new Error("渠道 / Provider ID 必须是字符串");
+  const cleaned = [...new Set(providers.map(item => item.trim()).filter(Boolean))];
+  if (cleaned.length > 64) throw new Error("渠道 / Provider ID 数量超过 64 个");
+  const bad = cleaned.filter(item => !PROVIDER_ID.test(item));
+  if (bad.length) throw new Error("渠道 / Provider ID 格式无效（需以小写字母开头，仅含小写字母、数字、_、-，最长 64）：" + bad.slice(0, 3).join(", "));
+  return cleaned;
+}
+
+function nextChannelState(previous, providers) {
+  const state = {};
+  for (const provider of providers) state[provider] = !(previous?.channelEnabled && previous.channelEnabled[provider] === false);
+  return state;
+}
+
 function isHostProvidedPeer(name) {
   return name === "@opencode/plugin" || name.startsWith("@opencode/")
     || name.startsWith("@earendil-works/pi-") || name.startsWith("@mariozechner/pi-");
@@ -177,6 +233,14 @@ function isHostProvidedPeer(name) {
 
 function plainObject(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
+  if (value && typeof value === "object") {
+    return "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + stableJson(value[key])).join(",") + "}";
+  }
+  return JSON.stringify(value);
 }
 
 class ScriptMarket {
@@ -292,42 +356,151 @@ class ScriptMarket {
     return { ok: true, enabled, package: safeInstalled(this.store.get(pkg.id)) };
   }
 
-  async installOne({ name, source, selector, providers = [], signal } = {}) {
+  setChannelEnabled({ id, name, channel, enabled } = {}) {
+    if (this.store.loadError) throw new Error("脚本包登记文件无法读取，已停止变更操作：" + this.store.loadError.message);
+    const channelName = String(channel || "").trim();
+    if (!PROVIDER_ID.test(channelName)) throw new Error("脚本渠道 ID 无效");
+    if (typeof enabled !== "boolean") throw new Error("脚本渠道启停状态无效");
+    const target = String(id || name || "").slice(0, 180);
+    const pkg = this.store.registry.find(item => item.id === target || item.name === target);
+    if (!pkg) return { ok: false, message: "脚本包未安装" };
+    if (!(pkg.providers || []).includes(channelName)) return { ok: false, message: "该渠道未在脚本包的渠道声明中" };
+    const currentEnabled = !(pkg.channelEnabled && pkg.channelEnabled[channelName] === false);
+    if (currentEnabled === enabled) return { ok: true, unchanged: true, channel: channelName, enabled, package: safeInstalled(pkg) };
+    const nextState = { ...(pkg.channelEnabled || {}) };
+    for (const provider of pkg.providers || []) nextState[provider] = !(nextState[provider] === false);
+    nextState[channelName] = enabled;
+    if (!this.store.update(pkg.id, { channelEnabled: nextState, error: null })) return { ok: false, message: "脚本渠道状态保存失败" };
+    return { ok: true, channel: channelName, enabled, package: safeInstalled(this.store.get(pkg.id)) };
+  }
+
+  async updateOne({ id, name, selector, signal } = {}) {
+    if (this.store.loadError) throw new Error("脚本包登记文件无法读取，已停止变更操作：" + this.store.loadError.message);
+    const target = String(id || name || "").slice(0, 180);
+    const pkg = this.store.registry.find(item => item.id === target || item.name === target);
+    if (!pkg) return { ok: false, message: "脚本包未安装" };
+    if (String(pkg.source || "").startsWith("local:")) throw new Error("本地脚本包更新由 AgentHub 主程序按原始本地路径处理");
+    let nextSelector = typeof selector === "string" && selector.trim() ? selector.trim() : "";
+    if (!nextSelector) {
+      // 更新沿登记中保存的原始选择器解析：GitHub 分支/标签拉取该 ref 的最新提交；
+      // npm / Magpie 保留原始版本号或 dist-tag；旧登记缺失选择器时才回落到默认值。
+      const saved = String(pkg.selector || "").trim();
+      if (String(pkg.source || "").startsWith("github:")) {
+        nextSelector = saved || install.parseSource(pkg.source)?.ref || "main";
+      } else {
+        nextSelector = saved || "latest";
+      }
+    }
+    const result = await this.installOne({ name: pkg.name, source: pkg.source, selector: nextSelector, storedSelector: nextSelector, providers: pkg.providers, update: true, signal });
+    if (result.unchanged) return { ...result, ok: true, unchanged: true, updated: false, message: "当前已是最新版本" };
+    return { ...result, updated: true, reinstalled: false, message: "脚本包已更新" };
+  }
+
+  async reinstallOne({ id, name, selector, signal } = {}) {
+    if (this.store.loadError) throw new Error("脚本包登记文件无法读取，已停止变更操作：" + this.store.loadError.message);
+    const target = String(id || name || "").slice(0, 180);
+    const pkg = this.store.registry.find(item => item.id === target || item.name === target);
+    if (!pkg) return { ok: false, message: "脚本包未安装" };
+    if (String(pkg.source || "").startsWith("local:")) throw new Error("本地脚本包重装由 AgentHub 主程序按原始本地路径处理");
+    let nextSelector = typeof selector === "string" && selector.trim() ? selector.trim() : "";
+    const parsedSource = install.parseSource(pkg.source);
+    const isGitHub = String(pkg.source || "").startsWith("github:");
+    const fallbackSelector = isGitHub ? (parsedSource?.ref || "main") : "latest";
+    const originalSelector = String(pkg.selector || "").trim() || fallbackSelector;
+    // 重装/修复固定已安装版本或提交来复核副本完整性，但登记里仍保留用户最初选择的
+    // 版本/分支选择器；只有调用方显式传入新选择器时才改写它。
+    const storedSelector = nextSelector || originalSelector;
+    if (!nextSelector) {
+      nextSelector = isGitHub
+        ? (pkg.commitSha || originalSelector)
+        : (pkg.version || originalSelector);
+    }
+    const result = await this.installOne({ name: pkg.name, source: pkg.source, selector: nextSelector, storedSelector, providers: pkg.providers, reinstall: true, signal });
+    return { ...result, ok: true, updated: false, reinstalled: true, unchanged: false, message: "脚本包已重装 / 修复" };
+  }
+
+  updateMeta({ id, name, providers, options } = {}) {
+    if (this.store.loadError) throw new Error("脚本包登记文件无法读取，已停止变更操作：" + this.store.loadError.message);
+    const target = String(id || name || "").slice(0, 180);
+    const pkg = this.store.registry.find(item => item.id === target || item.name === target);
+    if (!pkg) return { ok: false, message: "脚本包未安装" };
+    const hasProviders = providers !== undefined;
+    if (!hasProviders && options === undefined) return { ok: false, message: "缺少要修改的渠道声明或插件参数" };
+    let nextProviders = null;
+    if (hasProviders) {
+      if (!Array.isArray(providers)) return { ok: false, message: "渠道声明必须是 Provider ID 数组" };
+      nextProviders = normalizeProviders(providers);
+      if (!nextProviders.length) return { ok: false, message: "至少填写 1 个渠道 / Provider ID" };
+    }
+    const nextOptions = normalizeOptions(options);
+    const currentProviders = [...(pkg.providers || [])].sort();
+    const providersChanged = hasProviders && JSON.stringify(currentProviders) !== JSON.stringify([...nextProviders].sort());
+    const optionsChanged = nextOptions !== undefined && stableJson(plainObject(pkg.options)) !== stableJson(nextOptions);
+    if (!providersChanged && !optionsChanged) return { ok: true, unchanged: true, package: safeInstalled(pkg) };
+    const patch = {};
+    if (providersChanged) {
+      patch.providers = nextProviders;
+      patch.channelEnabled = nextChannelState(pkg, nextProviders);
+      patch.error = null;
+    }
+    if (optionsChanged) {
+      patch.options = nextOptions;
+      patch.error = null;
+    }
+    patch.updatedAt = Date.now();
+    if (!this.store.update(pkg.id, patch)) return { ok: false, message: "脚本包配置保存失败" };
+    return {
+      ok: true, unchanged: false,
+      providersChanged, optionsChanged,
+      package: safeInstalled(this.store.get(pkg.id)),
+    };
+  }
+
+  async installOne({ name, source, selector, storedSelector, providers = [], reinstall = false, update = false, signal } = {}) {
     if (this.store.loadError) throw new Error("脚本包登记文件无法读取，已停止变更操作：" + this.store.loadError.message);
     if (typeof source !== "string" || source.length > 400 || typeof name !== "string" || name.length > 180
-      || selector !== undefined && (typeof selector !== "string" || selector.length > 120)) throw new Error("Invalid script package request");
+      || selector !== undefined && (typeof selector !== "string" || selector.length > 120)
+      || storedSelector !== undefined && (typeof storedSelector !== "string" || storedSelector.length > 120)) throw new Error("Invalid script package request");
     if (source.startsWith("file:")) throw new Error("本地路径安装未开放；请使用 npm、Magpie 或 GitHub 来源");
     const parsed = install.parseSource(source, selector);
     if (!parsed || parsed.kind === "local") throw new Error("无效或不支持的脚本包来源");
     if (parsed.kind === "npm" && parsed.name !== name) throw new Error("安装包名与 npm 来源不一致");
+    const fromInstalled = update === true || reinstall === true;
     const requestedIdentity = sourceIdentity(source);
     // Magpie feed 的不可安装记录可能仍带 GitHub source（例如尚未发版的包）。
-    // 用安装 IPC 再核对一次目录状态，不能只依赖渲染层按钮禁用。
+    // 用安装 IPC 再核对一次目录状态，不能只依赖渲染层按钮禁用；按原来源更新/重装不依赖市场目录。
     let catalogRow = this.cache?.find(entry => entry.name === name && entry.source === source);
     let communityCatalog = null;
     const loadCommunity = async () => {
       if (!communityCatalog) communityCatalog = await this.catalog({ source: "community", signal });
       return communityCatalog;
     };
-    if (!catalogRow && (source.startsWith("magpie:") || source.startsWith("github:"))) {
+    if (!fromInstalled && !catalogRow && (source.startsWith("magpie:") || source.startsWith("github:"))) {
       const catalog = await loadCommunity();
       catalogRow = catalog.find(entry => entry.name === name && entry.source === source)
         || (requestedIdentity ? catalog.find(entry => sourceIdentity(entry.source) === requestedIdentity) : undefined);
     }
-    if (catalogRow?.installable === false) throw new Error(catalogRow.unavailableReason || "该 Magpie 插件暂不可安装");
+    if (!fromInstalled && catalogRow?.installable === false) throw new Error(catalogRow.unavailableReason || "该 Magpie 插件暂不可安装");
     const current = this.store.registry.find(item => item.name === name)
       || (requestedIdentity ? this.store.registry.find(item => sourceIdentity(item.source) === requestedIdentity) : undefined);
-    if (current && sourceIdentity(current.source) && requestedIdentity && sourceIdentity(current.source) !== requestedIdentity) {
-      throw new Error("已安装包来自另一来源；请先卸载，再从新来源安装");
+    if (current && sourceKey(current.source) !== sourceKey(source)) {
+      throw new Error("同名脚本包已从另一来源安装；不会静默覆盖，请先卸载原包再从新来源安装");
     }
     if (!current && this.store.registry.filter(item => item.enabled !== false).length >= MAX_ACTIVE_PACKAGES) throw new Error("同时启用的脚本包已达 16 个上限；请先卸载一个再安装");
-    const normalizedProviders = Array.isArray(providers) ? [...new Set(providers.filter(item => typeof item === "string" && PROVIDER_ID.test(item)))].slice(0, 64) : [];
+    const normalizedProviders = normalizeProviders(providers);
     const root = path.join(this.dataDir, "script-packages");
     const staging = path.join(root, ".staging-" + randomUUID());
     fs.mkdirSync(root, { recursive: true });
     try {
       const result = await install.installPackage({ source, selector, fetchImpl: this.downloadFetch, destDir: staging, expectedName: parsed.kind === "npm" ? name : undefined, signal });
-      if (current && current.version === result.version && current.sha256 === result.sha256) throw new Error("该包的当前版本已安装");
+      const sameContent = !!(current && current.version === result.version && current.sha256 === result.sha256);
+      if (sameContent && !reinstall) {
+        if (update) return { ok: true, unchanged: true, updated: false, package: safeInstalled(current), message: "当前已是最新版本" };
+        return {
+          ok: false, code: "ALREADY_INSTALLED", unchanged: true, package: safeInstalled(current),
+          message: "该包的当前版本与内容已安装；如需覆盖修复请使用「同版本重装 / 修复」",
+        };
+      }
       const pkgJson = JSON.parse(fs.readFileSync(path.join(staging, "package.json"), "utf8").replace(/^\uFEFF/, ""));
       const found = await entries.manifestEntries(staging, pkgJson);
       if (!found.length) throw new Error("包内未发现可运行的 OpenCode 插件入口");
@@ -336,33 +509,51 @@ class ScriptMarket {
       if (dependencyState.unpacked > MAX_TOTAL_UNPACKED) throw new Error("脚本包及依赖解包总量超过 256 MiB");
       if (dependencyState.entries > MAX_TOTAL_ARCHIVE_ENTRIES) throw new Error("脚本包及依赖文件条目超过 32768 项");
       await this.installDependencies(staging, pkgJson, signal, dependencyState, 0);
-      const destDir = path.join(root, result.name.replace(/[^a-zA-Z0-9_.-]/g, "_") + "-" + result.version.replace(/[^a-zA-Z0-9_.-]/g, "_") + "-" + result.sha256.slice(0, 12));
+      const baseDest = path.join(root, result.name.replace(/[^a-zA-Z0-9_.-]/g, "_") + "-" + result.version.replace(/[^a-zA-Z0-9_.-]/g, "_") + "-" + result.sha256.slice(0, 12));
+      let destDir = baseDest;
       if (fs.existsSync(destDir)) {
         const referenced = this.store.registry.some(item => item && path.resolve(String(item.destDir || "")) === path.resolve(destDir));
-        if (referenced) throw new Error("该版本已存在；请从已安装列表刷新");
-        // 卸载/回滚会保留旧版本目录；登记里已无引用的孤儿目录必须清掉再重装，
-        // 否则「卸载 → 再装同一版本」永远被残留目录挡住。
-        fs.rmSync(destDir, { recursive: true, force: true });
+        if (referenced) {
+          // 同版本重装/修复：保留旧目录用于失败回滚，新目录使用独立后缀。
+          destDir = baseDest + "-r" + randomUUID().slice(0, 8);
+        } else {
+          // 卸载/回滚会保留旧版本目录；登记里已无引用的孤儿目录必须清掉再重装，
+          // 否则「卸载 → 再装同一版本」永远被残留目录挡住。
+          fs.rmSync(destDir, { recursive: true, force: true });
+        }
       }
       fs.renameSync(staging, destDir);
       try {
         const derivedProvider = result.name.split("/").pop().replace(/^(?:opencode-|magpie-)/, "").replace(/-auth$/, "").toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^[^a-z]+/, "").slice(0, 64);
         const finalProviders = normalizedProviders.length ? normalizedProviders
-          : [PROVIDER_ID.test(derivedProvider) ? derivedProvider : "opencode-plugin"].filter(Boolean);
-        const record = this.store.add({ name: result.name, version: result.version, destDir, sha256: result.sha256, commitSha: result.commitSha,
+          : (current?.providers?.length ? [...current.providers] : [PROVIDER_ID.test(derivedProvider) ? derivedProvider : "opencode-plugin"].filter(Boolean));
+        const defaultSelector = parsed.kind === "github" ? (parsed.ref || "main") : "latest";
+        const requestedSelector = typeof selector === "string" && selector.trim() ? selector.trim() : defaultSelector;
+        const recordedSelector = typeof storedSelector === "string" && storedSelector.trim() ? storedSelector.trim() : requestedSelector;
+        const record = this.store.add({
+          name: result.name, version: result.version, destDir, sha256: result.sha256, commitSha: result.commitSha,
           providers: finalProviders,
-          source: String(source).slice(0, 240), enabled: current ? current.enabled !== false : true });
-        // 升级成功后清理旧版本目录：登记已指向新目录，旧目录不再可回滚，
-        // 留着只会在 script-packages 里堆积孤儿；安装失败/回滚不走这里，旧目录原样保留。
-        const previousDir = current?.destDir ? path.resolve(String(current.destDir)) : "";
-        if (previousDir && previousDir !== path.resolve(destDir)) {
-          try {
-            const relOld = path.relative(path.resolve(root), previousDir);
-            const stillReferenced = this.store.registry.some(item => item !== record && item && item.destDir && path.resolve(String(item.destDir)) === previousDir);
-            if (relOld && !path.isAbsolute(relOld) && relOld !== ".." && !relOld.startsWith(".." + path.sep) && !stillReferenced) fs.rmSync(previousDir, { recursive: true, force: true });
-          } catch { /* 旧目录清理失败不影响升级结果 */ }
-        }
-        return { ok: true, updated: !!current, package: safeInstalled(record), warning: "已安装运行依赖（不执行生命周期脚本）。第三方脚本会以当前用户权限运行；请只安装你信任的来源。" };
+          channelEnabled: nextChannelState(current, finalProviders),
+          selector: recordedSelector,
+          icon: current?.icon || catalogRow?.icon || "",
+          options: current?.options || {},
+          source: String(source).slice(0, 400),
+          enabled: current ? current.enabled !== false : true,
+        });
+        // 旧版本目录不能在登记写入后立刻删除：更新/重装还要由 AgentHub 主进程重启宿主并验证新包是否
+        // 可加载；若验证失败，主进程会恢复操作前的登记，旧目录必须仍然存在才能完成回滚。
+        // 清理交给主进程在宿主验证成功后执行（result.previousDir）；失败时新目录与旧目录都保留。
+        const previousDir = current?.destDir && path.resolve(String(current.destDir)) !== path.resolve(destDir)
+          ? path.resolve(String(current.destDir)) : "";
+        return {
+          ok: true,
+          updated: !!current && !reinstall && !sameContent,
+          reinstalled: !!reinstall,
+          unchanged: false,
+          previousDir,
+          package: safeInstalled(record),
+          warning: fromInstalled ? "" : "已安装运行依赖（不执行生命周期脚本）。第三方脚本会以当前用户权限运行；请只安装你信任的来源。",
+        };
       } catch (error) { fs.rmSync(destDir, { recursive: true, force: true }); throw error; }
     } finally { try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* 失败暂存目录由后续启动清理 */ } }
   }

@@ -1,3 +1,35 @@
+# v0.4.0 更新说明
+
+> 脚本宿主控制面新增「按原来源更新 / 同版本重装修复 / 修改渠道声明与插件参数 / 单渠道独立启停」，并修复多渠道路径升级前单渠道凭据不可见与上游 HTTP 200 + `finish_reason=error` 被当成功响应的问题。需配合 AgentHub v2.14.0 使用。
+
+## 新增（脚本包管理控制面）
+
+- **新方法 `update` / `reinstall` / `updateMeta` / `setChannelEnabled`**：宿主 `script.host.manage` 与 SDK runtime 白名单同步放行（`sdk/runtime/provider.cjs`、`src/main-opencode.cjs`）。
+  - `update`：按登记保存的原始来源与选择器（GitHub 分支/标签、npm/Magpie 版本或 dist-tag）拉取最新；同版本同内容返回 unchanged（「当前已是最新版本」）。
+  - `reinstall`：同版本重装 / 修复——GitHub 固定已安装 `commitSha`、npm/Magpie 固定已安装版本复核并覆盖副本，保留登记中的原始选择器；旧目录保留到主程序重启宿主验证成功后再清理，失败可回滚。
+  - `updateMeta`：修改已安装包登记的渠道声明（`providers`）与插件参数 `options`（JSON 对象，≤64 KiB），仅变更字段落盘并返回 `providersChanged` / `optionsChanged`；由主程序重启宿主验证，失败恢复登记。
+  - `setChannelEnabled`：单渠道启停；全部渠道停用时宿主跳过该包 worker，`list` 返回 `channels-disabled` 状态与 `enabledChannels`。
+- **登记格式升级**（registry-store.cjs / script-market.cjs）：InstalledStore 持久化 `selector` / `commitSha` / `options` / `channelEnabled` / `updatedAt` / `icon` 并清洗非法值；更新/重装保留已有 `options` 与 `installedAt`、刷新 `updatedAt`；同名不同来源按规范化 `sourceKey` 比较，一律拒绝覆盖；`providers` 入参严格校验（字符串数组、≤64 项、Provider ID 语法）。
+- **同版本安装保护**：命中同版本同内容返回 `ALREADY_INSTALLED` 并提示到「已安装」使用「重装 / 修复」，不再笼统报错；更新/重装不依赖市场目录。
+
+## 新增（插件参数 options）
+
+- **worker 初始化传参**：`isolated-provider.cjs` 在 `initialize` 时把登记的 `options` 传给 `plugin-worker.cjs`，由 worker 构造 provider（入口函数第二参数）；options 限 JSON 对象且 ≤64 KiB；未初始化前 `listModels` / `manage` / `invoke` 直接报错；`providerId` 缺省按包名推导（与宿主一致）。
+
+## 修复
+
+- **多渠道路径凭据迁移**（plugin-provider.cjs）：`PersistentStore` 保留首个声明渠道作为 legacy 单渠道 `_auth` 回落与迁移基准，避免配置新增/停用渠道后升级前保存的单渠道凭据不可见。
+- **上游错误帧识别**（bridge.cjs）：流式与 JSON 响应两条路径都在 `finish_reason=error` 时转成 `UPSTREAM_FAILED` 错误事件，避免部分上游把失败包装成 HTTP 200 正常结束帧、半截内容被当成功响应。
+- **授权路由更准确**（main-opencode.cjs）：`auth` 优先按包名路由，并补充「渠道已单独停用」「已安装但未加载」等可操作提示。
+
+## 清单与发版
+
+- `package.json` / `manifest.json` / `manifest.template.json` 版本 0.4.0，`manifest-opencode.json` 0.1.2。
+
+## 验证口径
+
+- 所有改动文件 `node --check`；`npm test` 全套通过；`node test/packaging-feed.test.cjs` 通过。
+
 # v0.3.1 更新说明
 
 > 修复慢速网络下 Magpie 脚本包与脚本市场下载被 30 秒总计时拦腰截断的问题，并收窄脚本宿主签名包体积：只携带运行必需的 semver，不再夹带 sharp / koffi 原生二进制。需配合 AgentHub v2.11.1 使用。

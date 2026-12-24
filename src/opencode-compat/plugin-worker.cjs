@@ -12,26 +12,45 @@ const privateStoreKey = process.env.AGENTHUB_PLUGIN_STORE_KEY;
 if (!pluginDir || !pluginName || !Array.isArray(channels) || !channels.length) throw new Error("Invalid isolated plugin worker environment");
 
 const peer = new RpcPeer({ input: process.stdin, output: fs.createWriteStream(null, { fd: 3, autoClose: false }), prefix: "w:", remotePrefix: "h:", maxFrameBytes: 16 * 1024 * 1024, maxConcurrent: 64 });
-const provider = makeAgentHubProvider({ pluginDir, pluginName, channels, dataDir, privateStoreKey, options: {}, log: () => {}, maxConcurrent: 4 });
+const MAX_OPTIONS_BYTES = 64 * 1024;
+let provider = null;
+function normalizeOptions(value) {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("插件参数（options）必须是 JSON 对象");
+  const text = JSON.stringify(value);
+  if (Buffer.byteLength(text, "utf8") > MAX_OPTIONS_BYTES) throw new Error("插件参数（options）超过 64 KiB 上限");
+  return JSON.parse(text);
+}
+function ensureProvider(options) {
+  if (provider) return provider;
+  provider = makeAgentHubProvider({ pluginDir, pluginName, channels, dataDir, privateStoreKey, options: normalizeOptions(options), log: () => {}, maxConcurrent: 4 });
+  return provider;
+}
 // 派生密钥只需用于创建私有存储；不要在 worker 进程环境里继续暴露主密钥。
 delete process.env.AGENTHUB_PLUGIN_STORE_KEY;
 // 宿主传入的运行期 provider id（带哈希）；缺省才回落到按包名推导的 id。
-const providerId = process.env.AGENTHUB_SCRIPT_PROVIDER_ID || provider.id;
+const providerId = process.env.AGENTHUB_SCRIPT_PROVIDER_ID || ("opencode-" + pluginName.replace(/[^a-zA-Z0-9_-]/g, "-").toLowerCase());
 const active = new Map();
 const MAX_INVOCATION_EVENTS = 65536;
 let generation = 1;
 
 peer.handle("initialize", params => {
   if (Number.isSafeInteger(params?.generation) && params.generation >= 1) generation = params.generation;
-  return Promise.resolve(provider.initialize()).then(result => ({ id: providerId, channels: provider.channels, upstreamProviderId: result.id }));
+  const activeProvider = ensureProvider(params?.options);
+  return Promise.resolve(activeProvider.initialize()).then(result => ({ id: providerId, channels: activeProvider.channels, upstreamProviderId: result.id }));
 });
-peer.handle("listModels", async params => provider.listModels(params || {}));
+peer.handle("listModels", async params => {
+  if (!provider) throw new Error("Plugin not initialized");
+  return provider.listModels(params || {});
+});
 peer.handle("manage", async params => {
+  if (!provider) throw new Error("Plugin not initialized");
   const hook = { "models.refresh": "refreshModels", "usage.query": "queryUsage", "checkin.claim": "checkin", claim: "claim", "claim.status": "claimStatus", "login.start": "loginStart", "login.poll": "loginPoll", "login.cancel": "loginCancel", "account.view": "accountView", "account.identity": "accountIdentity", "account.normalize": "accountNormalize", "admin.action": "adminAction" }[params?.method];
   if (!hook || typeof provider[hook] !== "function") return { supported: false, message: "operation not supported" };
   return { supported: true, result: await provider[hook]({ channel: params.channel, payload: params.payload || {} }) };
 });
 peer.handle("invoke", async (params, rpcContext) => {
+  if (!provider) throw new Error("Plugin not initialized");
   const invocationId = String(params?.invocationId || "");
   if (!invocationId) throw new Error("Invalid invocation id");
   const controller = new AbortController();

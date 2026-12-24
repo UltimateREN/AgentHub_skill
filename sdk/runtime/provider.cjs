@@ -61,7 +61,7 @@ class ProviderRuntime {
     if (capabilities.includes("ai.opencode-host@1") && typeof hostManage === "function") {
       peer.handle("script.host.manage", (params, ctx) => {
         assert(this.initialized && !this.closing && params?.generation === this.generation, "Script host generation unavailable");
-        assert(["catalog", "list", "install", "uninstall", "setEnabled", "auth"].includes(params?.method) && object(params.payload || {}), "Invalid script host management request");
+        assert(["catalog", "list", "install", "uninstall", "setEnabled", "auth", "update", "reinstall", "updateMeta", "setChannelEnabled"].includes(params?.method) && object(params.payload || {}), "Invalid script host management request");
         return hostManage(params.method, params.payload || {}, ctx);
       });
     }

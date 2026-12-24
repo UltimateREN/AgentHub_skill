@@ -75,7 +75,12 @@ async function collectPluginProviders({ privateStoreKey } = {}) {
   const started = await Promise.all(enabledPackages.slice(0, MAX_ACTIVE_PACKAGES).map(async pkg => {
     try {
       if (!fs.existsSync(pkg.destDir)) throw new Error("Package directory missing: " + pkg.destDir);
-      const channels = Array.isArray(pkg.providers) && pkg.providers.length ? pkg.providers : [pkg.name];
+      const declaredChannels = Array.isArray(pkg.providers) && pkg.providers.length ? pkg.providers : [pkg.name];
+      const channels = declaredChannels.filter(channel => !(pkg.channelEnabled && pkg.channelEnabled[channel] === false));
+      if (!channels.length) {
+        log("info", "opencode-loader", `Skipped plugin ${pkg.name}: all declared channels are disabled`);
+        return null;
+      }
       const slug = pkg.name.replace(/[^a-zA-Z0-9_-]/g, "-").toLowerCase().slice(0, 100);
       const runtimeProviderId = "opencode-" + slug + "-" + crypto.createHash("sha256").update(pkg.name).digest("hex").slice(0, 10);
       const packageKey = migratePackageStoreKey({ dataDir: PROVIDER_DATA_DIR, packageName: pkg.name, masterKey: privateStoreKey, log });
@@ -109,31 +114,45 @@ if (require.main === module) {
           listed.packages = listed.packages.map(pkg => {
             // 对象还在不等于 worker 还活着：单包 worker 崩溃/退出后必须如实报 failed，
             // 前端才会给出「重试加载」入口，而不是把调用错误显示成上游失败。
+            const declared = Array.isArray(pkg.providers) && pkg.providers.length ? pkg.providers : [pkg.name];
+            const enabledChannels = declared.filter(channel => !(pkg.channelEnabled && pkg.channelEnabled[channel] === false));
             const loaded = providers.some(provider => provider.packageName === pkg.name && provider.alive !== false);
             const index = activeIndex.get(pkg.name);
-            const runtimeStatus = pkg.enabled === false ? "disabled" : loaded ? "running"
-              : (Number.isInteger(index) && index >= MAX_ACTIVE_PACKAGES) ? "capacity" : "failed";
-            return { ...pkg, runtimeLoaded: loaded, runtimeStatus };
+            const runtimeStatus = pkg.enabled === false ? "disabled"
+              : !enabledChannels.length ? "channels-disabled"
+                : loaded ? "running"
+                  : (Number.isInteger(index) && index >= MAX_ACTIVE_PACKAGES) ? "capacity" : "failed";
+            return { ...pkg, enabledChannels, runtimeLoaded: loaded, runtimeStatus };
           });
           return listed;
         }
         if (method === "install") return await market.installOne({ name: payload.name, source: payload.source, selector: payload.selector, providers: payload.providers, signal: ctx.signal });
+        if (method === "update") return await market.updateOne({ id: payload.id, name: payload.name, selector: payload.selector, signal: ctx.signal });
+        if (method === "reinstall") return await market.reinstallOne({ id: payload.id, name: payload.name, selector: payload.selector, signal: ctx.signal });
         if (method === "uninstall") return market.uninstallOne({ id: payload.id, name: payload.name });
         if (method === "setEnabled") return market.setEnabled({ id: payload.id, name: payload.name, enabled: payload.enabled });
+        if (method === "setChannelEnabled") return market.setChannelEnabled({ id: payload.id, name: payload.name, channel: payload.channel, enabled: payload.enabled });
+        if (method === "updateMeta") return market.updateMeta({ id: payload.id, name: payload.name, providers: payload.providers, options: payload.options });
         if (method === "auth") {
           const actions = { start: "loginStart", poll: "loginPoll", cancel: "loginCancel", usage: "queryUsage", checkin: "checkin", claim: "claim", claimStatus: "claimStatus" };
           const hook = actions[payload.action];
           if (!hook) return { ok: false, message: "脚本渠道或操作不支持" };
           // 多个脚本包可能声明同一渠道：优先按包名路由，避免登录/额度/领取落到别的包。
           const packageName = typeof payload.name === "string" ? payload.name : "";
-          const provider = (packageName ? providers.find(item => item.packageName === packageName && item.channels.includes(payload.channel)) : null)
-            || providers.find(item => item.channels.includes(payload.channel));
-          if (!provider || typeof provider[hook] !== "function") {
-            // 已安装但未加载（停用/加载失败/超容量）的包给出可操作提示，避免被误报成「渠道不支持」。
-            const installed = store.registry.find(pkg => (packageName ? pkg.name === packageName : Array.isArray(pkg.providers) && pkg.providers.includes(payload.channel)));
-            return { ok: false, message: installed ? "该脚本渠道对应的脚本包尚未启用或加载失败，请先在已安装列表启用或重试加载" : "脚本渠道或操作不支持" };
+          const provider = packageName
+            ? providers.find(item => item.packageName === packageName && item.channels.includes(payload.channel))
+            : providers.find(item => item.channels.includes(payload.channel));
+          const installed = store.registry.find(pkg => (packageName
+            ? pkg.name === packageName
+            : (provider?.packageName === pkg.name) || (Array.isArray(pkg.providers) && pkg.providers.includes(payload.channel))));
+          if (provider && (!installed || installed.channelEnabled?.[payload.channel] !== false)) {
+            return { ok: true, result: await provider[hook]({ channel: payload.channel, payload: payload.request || {} }) };
           }
-          return { ok: true, result: await provider[hook]({ channel: payload.channel, payload: payload.request || {} }) };
+          if (installed && installed.channelEnabled && installed.channelEnabled[payload.channel] === false) {
+            return { ok: false, message: "该脚本渠道已单独停用，请先在已安装列表或修改配置中启用该渠道" };
+          }
+          // 已安装但未加载（停用/加载失败/超容量）的包给出可操作提示，避免被误报成「渠道不支持」。
+          return { ok: false, message: installed ? "该脚本渠道对应的脚本包尚未启用或加载失败，请先在已安装列表启用或重试加载" : "脚本渠道或操作不支持" };
         }
         return { ok: false, message: "Unknown script host operation" };
       } catch (error) {

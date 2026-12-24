@@ -109,7 +109,7 @@ function isolatedProvider({ pkg, dataDir, privateStoreKey, log }) {
     if (!peer.closed) peer.close(exitError);
   });
   const expectedProviderId = pkg.runtimeProviderId || ("opencode-" + String(pkg.name || "").replace(/[^a-zA-Z0-9_-]/g, "-").toLowerCase());
-  const ready = peer.call("initialize", { generation: 1 }, { timeoutMs: 30000 }).then(result => {
+  const ready = peer.call("initialize", { generation: 1, options: pkg.options && typeof pkg.options === "object" && !Array.isArray(pkg.options) ? pkg.options : {} }, { timeoutMs: 30000 }).then(result => {
     if (!protocol.identifier(result?.id) || result.id !== expectedProviderId || JSON.stringify(result.channels) !== JSON.stringify(pkg.providers)) throw new Error("Script worker handshake mismatch");
   });
   ready.catch(error => { readyError = error; });

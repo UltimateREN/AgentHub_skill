@@ -112,6 +112,7 @@ class PersistentStore {
     if (key && Object.hasOwn(this._accounts, key)) return Promise.resolve(this._accounts[key] ? JSON.parse(JSON.stringify(this._accounts[key])) : null);
     if (key && key !== this.legacyChannel) return Promise.resolve(null);
     if (key && Object.keys(this._accounts).length) return Promise.resolve(null);
+    if (key && this.multiChannel && this._auth) return Promise.resolve(JSON.parse(JSON.stringify(this._auth)));
     return this.get();
   }
   set(value) {
@@ -263,7 +264,9 @@ class InMemoryStore {
 // ---- 创建 AgentHub provider（一个 OpenCode/Magpie 插件对应一个或多个 provider） ----
 function makeAgentHubProvider({ pluginDir, pluginName, options, channels, log, maxConcurrent, dataDir, privateStoreKey }) {
   if (!Array.isArray(channels) || channels.length === 0) throw new Error("At least one channel required for plugin provider");
-  const runtime = new PluginRuntime({ pkgDir: pluginDir, name: pluginName, options, store: new PersistentStore({ dataDir, name: pluginName, privateStoreKey, legacyChannel: channels.length === 1 ? channels[0] : undefined, multiChannel: channels.length > 1 }), dataDir, log });
+  // 多渠道路径仍优先读取 accounts 分渠道凭据；保留首个声明渠道作为旧版单渠道 _auth 的迁移回落，
+  // 避免配置里新增/停用其它渠道后，升级前保存的单渠道凭据突然不可见。
+  const runtime = new PluginRuntime({ pkgDir: pluginDir, name: pluginName, options, store: new PersistentStore({ dataDir, name: pluginName, privateStoreKey, legacyChannel: channels[0], multiChannel: channels.length > 1 }), dataDir, log });
   // init() 必须在任何 ensureLoader/listModels 之前 await 一次（动态 import 入口）。
   let initPromise = null;
   const ensureInit = () => { if (!initPromise) initPromise = runtime.init(); return initPromise; };
